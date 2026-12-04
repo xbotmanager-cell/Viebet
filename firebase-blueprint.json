@@ -1,0 +1,445 @@
+{
+  "entities": {
+    "AdminRecord": {
+      "title": "AdminRecord",
+      "description": "Explicitly registered administrator record.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "whatsapp": { "type": "string", "minLength": 6, "maxLength": 24 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "whatsapp", "createdAt"]
+    },
+    "UserAccount": {
+      "title": "UserAccount",
+      "description": "Non-PII account metadata for a registered VieBet user.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 2, "maxLength": 64 },
+        "referralCode": { "type": "string", "minLength": 4, "maxLength": 24, "pattern": "^[A-Z0-9_\\-]+$" },
+        "referredBy": { "type": "string", "maxLength": 24 },
+        "termsAccepted": { "type": "boolean" },
+        "termsVersion": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "role": { "type": "string", "enum": ["user", "admin"] },
+        "photoURL": { "type": "string", "maxLength": 512 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "referralCode", "termsAccepted", "termsVersion", "role", "createdAt", "updatedAt"]
+    },
+    "UserPrivateInfo": {
+      "title": "UserPrivateInfo",
+      "description": "Isolated PII and wallet balances for a user.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "format": "email", "maxLength": 120 },
+        "phone": { "type": "string", "minLength": 6, "maxLength": 24, "pattern": "^[+0-9\\s\\-]{6,24}$" },
+        "cashBalance": { "type": "number" },
+        "bonusBalance": { "type": "number" },
+        "giftBalance": { "type": "number" },
+        "wageringRequired": { "type": "number" },
+        "wageringProgress": { "type": "number" },
+        "firstDepositClaimed": { "type": "boolean" },
+        "totalDeposited": { "type": "number" },
+        "totalWon": { "type": "number" },
+        "referralEarnings": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "phone", "cashBalance", "bonusBalance", "giftBalance", "wageringRequired", "wageringProgress", "firstDepositClaimed", "totalDeposited", "totalWon", "referralEarnings", "createdAt", "updatedAt"]
+    },
+    "UserPreferences": {
+      "title": "UserPreferences",
+      "description": "User appearance and notification preferences.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "theme": { "type": "string", "enum": ["light", "dark", "system"] },
+        "soundEnabled": { "type": "boolean" },
+        "notifBets": { "type": "boolean" },
+        "notifPayments": { "type": "boolean" },
+        "notifPromos": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "theme", "soundEnabled", "notifBets", "notifPayments", "notifPromos", "updatedAt"]
+    },
+    "Deposit": {
+      "title": "Deposit",
+      "description": "Malipo PayWay deposit transaction bounded between 1,000 and 2,000,000 TSh.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "amount": { "type": "number" },
+        "method": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "phone": { "type": "string", "minLength": 6, "maxLength": 24 },
+        "promoCode": { "type": "string", "maxLength": 32 },
+        "malipopayRef": { "type": "string", "maxLength": 80 },
+        "txRef": { "type": "string", "maxLength": 80 },
+        "bonusGranted": { "type": "number" },
+        "status": { "type": "string", "enum": ["pending", "successful", "failed", "completed"] },
+        "failureReason": { "type": "string", "maxLength": 240 },
+        "creditClaimed": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "uid", "amount", "method", "phone", "bonusGranted", "status", "createdAt"]
+    },
+    "Withdrawal": {
+      "title": "Withdrawal",
+      "description": "Malipo PayWay withdrawal request with approval status workflow.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "amount": { "type": "number" },
+        "method": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "phone": { "type": "string", "minLength": 6, "maxLength": 24, "pattern": "^[+0-9\\s\\-]{6,24}$" },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+        "adminNote": { "type": "string", "maxLength": 240 },
+        "malipopayRef": { "type": "string", "maxLength": 80 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "processedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "uid", "displayName", "amount", "method", "phone", "status", "createdAt"]
+    },
+    "Transaction": {
+      "title": "Transaction",
+      "description": "Unified wallet ledger entry for deposits, withdrawals, winnings, cash outs, bonuses, and gifts.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "type": { "type": "string", "enum": ["deposit", "withdrawal", "winning", "cashout", "bonus", "gift"] },
+        "amount": { "type": "number" },
+        "status": { "type": "string", "enum": ["pending", "successful", "failed", "approved", "rejected"] },
+        "reference": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "provider": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "detail": { "type": "string", "maxLength": 240 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "uid", "type", "amount", "status", "reference", "provider", "title", "createdAt"]
+    },
+    "CoinFlipBet": {
+      "title": "CoinFlipBet",
+      "description": "Heads and Tails coin-flip casino bet.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "choice": { "type": "string", "enum": ["heads", "tails"] },
+        "outcome": { "type": "string", "enum": ["heads", "tails"] },
+        "stake": { "type": "number" },
+        "balanceType": { "type": "string", "enum": ["cash", "bonus", "gift"] },
+        "multiplier": { "type": "number" },
+        "won": { "type": "boolean" },
+        "payout": { "type": "number" },
+        "seedHash": { "type": "string", "minLength": 16, "maxLength": 128 },
+        "seed": { "type": "string", "minLength": 16, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "uid", "choice", "outcome", "stake", "balanceType", "multiplier", "won", "payout", "seedHash", "seed", "createdAt"]
+    },
+    "Bet": {
+      "title": "Bet",
+      "description": "Sportsbook ticket containing single, express, or system selections with Cash Out support.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "betType": { "type": "string", "enum": ["single", "express", "system"] },
+        "stake": { "type": "number" },
+        "originalStake": { "type": "number" },
+        "balanceType": { "type": "string", "enum": ["cash", "bonus", "gift"] },
+        "totalOdds": { "type": "number" },
+        "potentialPayout": { "type": "number" },
+        "status": { "type": "string", "enum": ["pending", "won", "lost", "void", "cashed_out"] },
+        "payout": { "type": "number" },
+        "cashedOutAmount": { "type": "number" },
+        "partialCashoutTotal": { "type": "number" },
+        "cashoutCount": { "type": "number" },
+        "selections": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "settledAt": { "type": "string", "format": "date-time" },
+        "cashedOutAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "uid", "betType", "stake", "balanceType", "totalOdds", "potentialPayout", "status", "payout", "selections", "createdAt"]
+    },
+    "PublicTicket": {
+      "title": "PublicTicket",
+      "description": "Sanitized official bet verification record without any private customer PII.",
+      "type": "object",
+      "properties": {
+        "ticketRef": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "betType": { "type": "string", "enum": ["single", "express", "system"] },
+        "stake": { "type": "number" },
+        "originalStake": { "type": "number" },
+        "totalOdds": { "type": "number" },
+        "potentialPayout": { "type": "number" },
+        "status": { "type": "string", "enum": ["pending", "won", "lost", "void", "cashed_out"] },
+        "payout": { "type": "number" },
+        "cashedOutAmount": { "type": "number" },
+        "partialCashoutTotal": { "type": "number" },
+        "selections": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "settledAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ticketRef", "betType", "stake", "totalOdds", "potentialPayout", "status", "payout", "selections", "createdAt"]
+    },
+    "CrashBet": {
+      "title": "CrashBet",
+      "description": "Crash casino round bet.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "roundId": { "type": "number" },
+        "seedHash": { "type": "string", "minLength": 16, "maxLength": 128 },
+        "stake": { "type": "number" },
+        "balanceType": { "type": "string", "enum": ["cash", "bonus", "gift"] },
+        "cashoutMultiplier": { "type": "number" },
+        "crashPoint": { "type": "number" },
+        "payout": { "type": "number" },
+        "status": { "type": "string", "enum": ["active", "cashed_out", "crashed"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "uid", "roundId", "seedHash", "stake", "balanceType", "payout", "status", "createdAt"]
+    },
+    "Referral": {
+      "title": "Referral",
+      "description": "Referral attribution and reward record.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "referrerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "referrerCode": { "type": "string", "minLength": 4, "maxLength": 24 },
+        "referredUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "referredName": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "status": { "type": "string", "enum": ["pending", "rewarded"] },
+        "rewardAmount": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "referrerUid", "referrerCode", "referredUid", "referredName", "status", "rewardAmount", "createdAt"]
+    },
+    "Jackpot": {
+      "title": "Jackpot",
+      "description": "Multi-match Pick-1X2 jackpot pool.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "entryFee": { "type": "number" },
+        "pool": { "type": "number" },
+        "status": { "type": "string", "enum": ["open", "settled"] },
+        "matchIds": { "type": "array" },
+        "matchLabels": { "type": "array" },
+        "results": { "type": "object" },
+        "isPublic": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "title", "entryFee", "pool", "status", "matchIds", "matchLabels", "isPublic", "createdAt"]
+    },
+    "JackpotEntry": {
+      "title": "JackpotEntry",
+      "description": "User ticket submitted to a Jackpot pool.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "jackpotId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "picks": { "type": "object" },
+        "entryFee": { "type": "number" },
+        "correct": { "type": "number" },
+        "payout": { "type": "number" },
+        "status": { "type": "string", "enum": ["pending", "settled"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "jackpotId", "uid", "displayName", "picks", "entryFee", "correct", "payout", "status", "createdAt"]
+    },
+    "LeagueState": {
+      "title": "LeagueState",
+      "description": "Synced league table standings and round progress.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "sport": { "type": "string", "minLength": 2, "maxLength": 32 },
+        "name": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "seasonNumber": { "type": "number" },
+        "currentRound": { "type": "number" },
+        "standings": { "type": "array" },
+        "isPublic": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "sport", "name", "seasonNumber", "currentRound", "standings", "isPublic", "updatedAt"]
+    },
+    "MatchRecord": {
+      "title": "MatchRecord",
+      "description": "Immutable finished match record with seed and summary.",
+      "type": "object",
+      "properties": {
+        "matchId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "leagueId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "sport": { "type": "string", "minLength": 2, "maxLength": 32 },
+        "homeName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "awayName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "homeScore": { "type": "number" },
+        "awayScore": { "type": "number" },
+        "winner": { "type": "string", "enum": ["home", "away", "draw"] },
+        "seed": { "type": "string", "minLength": 16, "maxLength": 128 },
+        "seedHash": { "type": "string", "minLength": 16, "maxLength": 128 },
+        "resultHash": { "type": "string", "minLength": 16, "maxLength": 128 },
+        "summary": { "type": "string", "maxLength": 1200 },
+        "isPublic": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["matchId", "leagueId", "sport", "homeName", "awayName", "homeScore", "awayScore", "winner", "seed", "seedHash", "resultHash", "isPublic", "createdAt"]
+    },
+    "MatchSecret": {
+      "title": "MatchSecret",
+      "description": "Immutable pre-committed match outcome visible strictly read-only to Admin.",
+      "type": "object",
+      "properties": {
+        "matchId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "leagueId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "sport": { "type": "string", "minLength": 2, "maxLength": 32 },
+        "homeName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "awayName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "homeScore": { "type": "number" },
+        "awayScore": { "type": "number" },
+        "winner": { "type": "string", "enum": ["home", "away", "draw"] },
+        "seedHash": { "type": "string", "minLength": 16, "maxLength": 128 },
+        "resultHash": { "type": "string", "minLength": 16, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["matchId", "leagueId", "sport", "homeName", "awayName", "homeScore", "awayScore", "winner", "seedHash", "resultHash", "createdAt"]
+    },
+    "GiftLog": {
+      "title": "GiftLog",
+      "description": "Immutable admin gift money distribution audit record.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "targetType": { "type": "string", "enum": ["single", "all"] },
+        "targetUid": { "type": "string", "maxLength": 128 },
+        "targetLabel": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "amount": { "type": "number" },
+        "note": { "type": "string", "maxLength": 240 },
+        "adminUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "targetType", "targetLabel", "amount", "adminUid", "createdAt"]
+    },
+    "Notification": {
+      "title": "Notification",
+      "description": "User notification for gifts, bet settlements, and referral rewards.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "body": { "type": "string", "minLength": 1, "maxLength": 400 },
+        "kind": { "type": "string", "enum": ["gift", "bet", "deposit", "referral", "system"] },
+        "read": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "uid", "title", "body", "kind", "read", "createdAt"]
+    },
+    "ReferralCode": {
+      "title": "ReferralCode",
+      "description": "Public lookup mapping a referral code to its owner UID.",
+      "type": "object",
+      "properties": {
+        "code": { "type": "string", "minLength": 4, "maxLength": 24, "pattern": "^[A-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerName": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "isPublic": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["code", "ownerUid", "ownerName", "isPublic", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/referral_codes/{code}": {
+      "schema": { "$ref": "#/entities/ReferralCode" },
+      "description": "Public referral code directory for attribution."
+    },
+    "/admins/{adminId}": {
+      "schema": { "$ref": "#/entities/AdminRecord" },
+      "description": "Explicit administrator accounts."
+    },
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserAccount" },
+      "description": "User account registration metadata without PII."
+    },
+    "/users/{userId}/private/{docId}": {
+      "schema": { "$ref": "#/entities/UserPrivateInfo" },
+      "description": "PII (phone, email), wallet balances, and user preferences strictly isolated to owner and admin."
+    },
+    "/deposits/{depositId}": {
+      "schema": { "$ref": "#/entities/Deposit" },
+      "description": "Malipo PayWay deposit transactions with enforced 1,000 - 2,000,000 bounds."
+    },
+    "/withdrawals/{withdrawalId}": {
+      "schema": { "$ref": "#/entities/Withdrawal" },
+      "description": "Malipo PayWay withdrawal requests."
+    },
+    "/transactions/{txId}": {
+      "schema": { "$ref": "#/entities/Transaction" },
+      "description": "Unified wallet transaction ledger."
+    },
+    "/bets/{betId}": {
+      "schema": { "$ref": "#/entities/Bet" },
+      "description": "Sportsbook bet tickets."
+    },
+    "/public_tickets/{ticketRef}": {
+      "schema": { "$ref": "#/entities/PublicTicket" },
+      "description": "Sanitized official bet records for public Verify Bet lookup without PII."
+    },
+    "/crash_bets/{betId}": {
+      "schema": { "$ref": "#/entities/CrashBet" },
+      "description": "Crash casino bets."
+    },
+    "/coin_flips/{betId}": {
+      "schema": { "$ref": "#/entities/CoinFlipBet" },
+      "description": "Heads and Tails coin flip casino bets."
+    },
+    "/referrals/{referralId}": {
+      "schema": { "$ref": "#/entities/Referral" },
+      "description": "Referral attribution and bonus payouts."
+    },
+    "/jackpots/{jackpotId}": {
+      "schema": { "$ref": "#/entities/Jackpot" },
+      "description": "Jackpot pools and match schedules."
+    },
+    "/jackpot_entries/{entryId}": {
+      "schema": { "$ref": "#/entities/JackpotEntry" },
+      "description": "User jackpot ticket picks."
+    },
+    "/leagues/{leagueId}": {
+      "schema": { "$ref": "#/entities/LeagueState" },
+      "description": "Synced league standings and current season round."
+    },
+    "/match_records/{matchId}": {
+      "schema": { "$ref": "#/entities/MatchRecord" },
+      "description": "Immutable completed match history."
+    },
+    "/match_secrets/{matchId}": {
+      "schema": { "$ref": "#/entities/MatchSecret" },
+      "description": "Immutable pre-committed match results readable strictly by Admin."
+    },
+    "/gift_logs/{logId}": {
+      "schema": { "$ref": "#/entities/GiftLog" },
+      "description": "Admin gift money distribution audit log."
+    },
+    "/notifications/{notifId}": {
+      "schema": { "$ref": "#/entities/Notification" },
+      "description": "Per-user notifications."
+    }
+  }
+}

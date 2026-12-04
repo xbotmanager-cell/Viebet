@@ -1,0 +1,676 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 1. Global Default-Deny Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Shared Hardened Primitives ---
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+    function incoming() {
+      return request.resource.data;
+    }
+    function existing() {
+      return resource.data;
+    }
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+    function isAdmin() {
+      return isSignedIn() && (
+        request.auth.token.email == 'zbunnymd@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    // --- Validation Blueprints ---
+    function isValidUserAccount(data) {
+      return data.keys().hasAll(['uid', 'displayName', 'referralCode', 'termsAccepted', 'termsVersion', 'role', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'referralCode', 'referredBy', 'termsAccepted', 'termsVersion', 'role', 'photoURL', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.displayName is string && data.displayName.size() >= 2 && data.displayName.size() <= 64
+        && data.referralCode is string && data.referralCode.size() >= 4 && data.referralCode.size() <= 24 && data.referralCode.matches('^[A-Z0-9_\\-]+$')
+        && (!('referredBy' in data) || (data.referredBy is string && data.referredBy.size() <= 24))
+        && (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 512))
+        && data.termsAccepted is bool && data.termsAccepted == true
+        && data.termsVersion is string && data.termsVersion.size() >= 1 && data.termsVersion.size() <= 32
+        && data.role is string && data.role in ['user', 'admin'];
+    }
+
+    function isValidUserPrivateInfo(data) {
+      return data.keys().hasAll(['uid', 'email', 'phone', 'cashBalance', 'bonusBalance', 'giftBalance', 'wageringRequired', 'wageringProgress', 'firstDepositClaimed', 'totalDeposited', 'totalWon', 'referralEarnings', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'phone', 'cashBalance', 'bonusBalance', 'giftBalance', 'wageringRequired', 'wageringProgress', 'firstDepositClaimed', 'totalDeposited', 'totalWon', 'referralEarnings', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 120
+        && data.phone is string && data.phone.size() >= 6 && data.phone.size() <= 24 && data.phone.matches('^[+0-9\\s\\-]{6,24}$')
+        && data.cashBalance is number && data.cashBalance >= 0
+        && data.bonusBalance is number && data.bonusBalance >= 0
+        && data.giftBalance is number && data.giftBalance >= 0
+        && data.wageringRequired is number && data.wageringRequired >= 0
+        && data.wageringProgress is number && data.wageringProgress >= 0
+        && data.firstDepositClaimed is bool
+        && data.totalDeposited is number && data.totalDeposited >= 0
+        && data.totalWon is number && data.totalWon >= 0
+        && data.referralEarnings is number && data.referralEarnings >= 0;
+    }
+
+    function isValidUserPreferences(data) {
+      return data.keys().hasAll(['uid', 'theme', 'soundEnabled', 'notifBets', 'notifPayments', 'notifPromos', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'theme', 'soundEnabled', 'notifBets', 'notifPayments', 'notifPromos', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.theme is string && data.theme in ['light', 'dark', 'system']
+        && data.soundEnabled is bool
+        && data.notifBets is bool
+        && data.notifPayments is bool
+        && data.notifPromos is bool;
+    }
+
+    function isValidDeposit(data) {
+      return data.keys().hasAll(['id', 'uid', 'amount', 'method', 'phone', 'bonusGranted', 'status', 'createdAt'])
+        && data.keys().hasOnly(['id', 'uid', 'amount', 'method', 'phone', 'promoCode', 'malipopayRef', 'txRef', 'bonusGranted', 'status', 'failureReason', 'creditClaimed', 'createdAt', 'updatedAt'])
+        && isValidId(data.id)
+        && isValidId(data.uid)
+        && data.amount is number && data.amount >= 1000 && data.amount <= 2000000
+        && data.method is string && data.method.size() >= 2 && data.method.size() <= 40
+        && data.phone is string && data.phone.size() >= 6 && data.phone.size() <= 24
+        && (!('promoCode' in data) || (data.promoCode is string && data.promoCode.size() <= 32))
+        && (!('malipopayRef' in data) || (data.malipopayRef is string && data.malipopayRef.size() <= 80))
+        && (!('txRef' in data) || (data.txRef is string && data.txRef.size() <= 80))
+        && (!('failureReason' in data) || (data.failureReason is string && data.failureReason.size() <= 240))
+        && (!('creditClaimed' in data) || data.creditClaimed is bool)
+        && data.bonusGranted is number && data.bonusGranted >= 0
+        && data.status is string && data.status in ['pending', 'successful', 'failed', 'completed'];
+    }
+
+    function isValidWithdrawal(data) {
+      return data.keys().hasAll(['id', 'uid', 'displayName', 'amount', 'method', 'phone', 'status', 'createdAt'])
+        && data.keys().hasOnly(['id', 'uid', 'displayName', 'amount', 'method', 'phone', 'status', 'adminNote', 'malipopayRef', 'createdAt', 'processedAt'])
+        && isValidId(data.id)
+        && isValidId(data.uid)
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 64
+        && data.amount is number && data.amount >= 1000 && data.amount <= 2000000
+        && data.method is string && data.method.size() >= 2 && data.method.size() <= 40
+        && data.phone is string && data.phone.size() >= 6 && data.phone.size() <= 24 && data.phone.matches('^[+0-9\\s\\-]{6,24}$')
+        && data.status is string && data.status in ['pending', 'approved', 'rejected']
+        && (!('adminNote' in data) || (data.adminNote is string && data.adminNote.size() <= 240))
+        && (!('malipopayRef' in data) || (data.malipopayRef is string && data.malipopayRef.size() <= 80));
+    }
+
+    function isValidTransaction(data) {
+      return data.keys().hasAll(['id', 'uid', 'type', 'amount', 'status', 'reference', 'provider', 'title', 'createdAt'])
+        && data.keys().hasOnly(['id', 'uid', 'type', 'amount', 'status', 'reference', 'provider', 'title', 'detail', 'createdAt'])
+        && isValidId(data.id)
+        && isValidId(data.uid)
+        && data.type is string && data.type in ['deposit', 'withdrawal', 'winning', 'cashout', 'bonus', 'gift']
+        && data.amount is number && data.amount >= 0 && data.amount <= 100000000
+        && data.status is string && data.status in ['pending', 'successful', 'failed', 'approved', 'rejected']
+        && data.reference is string && data.reference.size() >= 1 && data.reference.size() <= 128
+        && data.provider is string && data.provider.size() >= 1 && data.provider.size() <= 64
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 120
+        && (!('detail' in data) || (data.detail is string && data.detail.size() <= 240));
+    }
+
+    function isValidCoinFlipBet(data) {
+      return data.keys().hasAll(['id', 'uid', 'choice', 'outcome', 'stake', 'balanceType', 'multiplier', 'won', 'payout', 'seedHash', 'seed', 'createdAt'])
+        && data.keys().hasOnly(['id', 'uid', 'choice', 'outcome', 'stake', 'balanceType', 'multiplier', 'won', 'payout', 'seedHash', 'seed', 'createdAt'])
+        && isValidId(data.id)
+        && isValidId(data.uid)
+        && data.uid == request.auth.uid
+        && data.choice is string && data.choice in ['heads', 'tails']
+        && data.outcome is string && data.outcome in ['heads', 'tails']
+        && data.stake is number && data.stake >= 100 && data.stake <= 2000000
+        && data.balanceType is string && data.balanceType in ['cash', 'bonus', 'gift']
+        && data.multiplier is number && data.multiplier >= 1.0 && data.multiplier <= 2.0
+        && data.won is bool
+        && data.payout is number && data.payout >= 0
+        && data.seedHash is string && data.seedHash.size() >= 16 && data.seedHash.size() <= 128
+        && data.seed is string && data.seed.size() >= 16 && data.seed.size() <= 128;
+    }
+
+    function isValidBet(data) {
+      return data.keys().hasAll(['id', 'uid', 'betType', 'stake', 'balanceType', 'totalOdds', 'potentialPayout', 'status', 'payout', 'selections', 'createdAt'])
+        && data.keys().hasOnly(['id', 'uid', 'betType', 'stake', 'originalStake', 'balanceType', 'totalOdds', 'potentialPayout', 'status', 'payout', 'cashedOutAmount', 'partialCashoutTotal', 'cashoutCount', 'selections', 'createdAt', 'settledAt', 'cashedOutAt'])
+        && isValidId(data.id)
+        && isValidId(data.uid)
+        && data.uid == request.auth.uid
+        && data.betType is string && data.betType in ['single', 'express', 'system']
+        && data.stake is number && data.stake >= 100
+        && (!('originalStake' in data) || (data.originalStake is number && data.originalStake >= 100))
+        && data.balanceType is string && data.balanceType in ['cash', 'bonus', 'gift']
+        && data.totalOdds is number && data.totalOdds >= 1.01
+        && data.potentialPayout is number && data.potentialPayout >= 0
+        && data.status is string && data.status in ['pending', 'won', 'lost', 'void', 'cashed_out']
+        && data.payout is number && data.payout >= 0
+        && (!('cashedOutAmount' in data) || (data.cashedOutAmount is number && data.cashedOutAmount >= 0))
+        && (!('partialCashoutTotal' in data) || (data.partialCashoutTotal is number && data.partialCashoutTotal >= 0))
+        && (!('cashoutCount' in data) || (data.cashoutCount is number && data.cashoutCount >= 0))
+        && data.selections is list && data.selections.size() >= 1 && data.selections.size() <= 20
+        && data.selections[0] is map;
+    }
+
+    function isValidPublicTicket(data) {
+      return data.keys().hasAll(['ticketRef', 'betType', 'stake', 'totalOdds', 'potentialPayout', 'status', 'payout', 'selections', 'createdAt'])
+        && data.keys().hasOnly(['ticketRef', 'betType', 'stake', 'originalStake', 'totalOdds', 'potentialPayout', 'status', 'payout', 'cashedOutAmount', 'partialCashoutTotal', 'selections', 'createdAt', 'settledAt'])
+        && isValidId(data.ticketRef)
+        && data.betType is string && data.betType in ['single', 'express', 'system']
+        && data.stake is number && data.stake >= 100
+        && (!('originalStake' in data) || (data.originalStake is number && data.originalStake >= 100))
+        && data.totalOdds is number && data.totalOdds >= 1.01
+        && data.potentialPayout is number && data.potentialPayout >= 0
+        && data.status is string && data.status in ['pending', 'won', 'lost', 'void', 'cashed_out']
+        && data.payout is number && data.payout >= 0
+        && (!('cashedOutAmount' in data) || (data.cashedOutAmount is number && data.cashedOutAmount >= 0))
+        && (!('partialCashoutTotal' in data) || (data.partialCashoutTotal is number && data.partialCashoutTotal >= 0))
+        && data.selections is list && data.selections.size() >= 1 && data.selections.size() <= 20
+        && data.selections[0] is map;
+    }
+
+    function isValidCrashBet(data) {
+      return data.keys().hasAll(['id', 'uid', 'roundId', 'seedHash', 'stake', 'balanceType', 'payout', 'status', 'createdAt'])
+        && data.keys().hasOnly(['id', 'uid', 'roundId', 'seedHash', 'stake', 'balanceType', 'autoCashout', 'cashoutMultiplier', 'crashPoint', 'payout', 'status', 'createdAt', 'settledAt'])
+        && isValidId(data.id)
+        && isValidId(data.uid)
+        && data.uid == request.auth.uid
+        && data.roundId is number && data.roundId >= 1
+        && data.seedHash is string && data.seedHash.size() >= 16 && data.seedHash.size() <= 128
+        && data.stake is number && data.stake >= 100
+        && data.balanceType is string && data.balanceType in ['cash', 'bonus', 'gift']
+        && (!('autoCashout' in data) || (data.autoCashout is number && data.autoCashout >= 1.01))
+        && (!('cashoutMultiplier' in data) || (data.cashoutMultiplier is number && data.cashoutMultiplier >= 1.0))
+        && (!('crashPoint' in data) || (data.crashPoint is number && data.crashPoint >= 1.0))
+        && data.payout is number && data.payout >= 0
+        && data.status is string && data.status in ['active', 'cashed_out', 'crashed'];
+    }
+
+    function isValidReferral(data) {
+      return data.keys().hasAll(['id', 'referrerUid', 'referrerCode', 'referredUid', 'referredName', 'status', 'rewardAmount', 'createdAt'])
+        && data.keys().hasOnly(['id', 'referrerUid', 'referrerCode', 'referredUid', 'referredName', 'status', 'rewardAmount', 'createdAt'])
+        && isValidId(data.id)
+        && isValidId(data.referrerUid)
+        && data.referrerCode is string && data.referrerCode.size() >= 4 && data.referrerCode.size() <= 24
+        && isValidId(data.referredUid)
+        && data.referredName is string && data.referredName.size() >= 1 && data.referredName.size() <= 64
+        && data.status is string && data.status in ['pending', 'rewarded']
+        && data.rewardAmount is number && data.rewardAmount >= 0;
+    }
+
+    function isValidJackpot(data) {
+      return data.keys().hasAll(['id', 'title', 'entryFee', 'pool', 'status', 'matchIds', 'matchLabels', 'isPublic', 'createdAt'])
+        && data.keys().hasOnly(['id', 'title', 'entryFee', 'pool', 'status', 'matchIds', 'matchLabels', 'results', 'isPublic', 'createdAt'])
+        && isValidId(data.id)
+        && data.title is string && data.title.size() >= 2 && data.title.size() <= 100
+        && data.entryFee is number && data.entryFee >= 500
+        && data.pool is number && data.pool >= 0
+        && data.status is string && data.status in ['open', 'settled']
+        && data.matchIds is list && data.matchIds.size() >= 1 && data.matchIds.size() <= 15 && data.matchIds[0] is string
+        && data.matchLabels is list && data.matchLabels.size() >= 1 && data.matchLabels.size() <= 15 && data.matchLabels[0] is string
+        && (!('results' in data) || data.results is map)
+        && data.isPublic is bool && data.isPublic == true;
+    }
+
+    function isValidJackpotEntry(data) {
+      return data.keys().hasAll(['id', 'jackpotId', 'uid', 'displayName', 'picks', 'entryFee', 'correct', 'payout', 'status', 'createdAt'])
+        && data.keys().hasOnly(['id', 'jackpotId', 'uid', 'displayName', 'picks', 'entryFee', 'correct', 'payout', 'status', 'createdAt'])
+        && isValidId(data.id)
+        && isValidId(data.jackpotId)
+        && isValidId(data.uid)
+        && data.uid == request.auth.uid
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 64
+        && data.picks is map
+        && data.entryFee is number && data.entryFee >= 500
+        && data.correct is number && data.correct >= 0
+        && data.payout is number && data.payout >= 0
+        && data.status is string && data.status in ['pending', 'settled'];
+    }
+
+    function isValidLeagueState(data) {
+      return data.keys().hasAll(['id', 'sport', 'name', 'seasonNumber', 'currentRound', 'standings', 'isPublic', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'sport', 'name', 'seasonNumber', 'currentRound', 'standings', 'isPublic', 'updatedAt'])
+        && isValidId(data.id)
+        && data.sport is string && data.sport.size() >= 2 && data.sport.size() <= 32
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 100
+        && data.seasonNumber is number && data.seasonNumber >= 1
+        && data.currentRound is number && data.currentRound >= 0
+        && data.standings is list && data.standings.size() >= 1 && data.standings.size() <= 40 && data.standings[0] is map
+        && data.isPublic is bool && data.isPublic == true;
+    }
+
+    function isValidMatchRecord(data) {
+      return data.keys().hasAll(['matchId', 'leagueId', 'sport', 'homeName', 'awayName', 'homeScore', 'awayScore', 'winner', 'seed', 'seedHash', 'resultHash', 'isPublic', 'createdAt'])
+        && data.keys().hasOnly(['matchId', 'leagueId', 'sport', 'homeName', 'awayName', 'homeScore', 'awayScore', 'winner', 'seed', 'seedHash', 'resultHash', 'summary', 'isPublic', 'createdAt'])
+        && isValidId(data.matchId)
+        && data.leagueId is string && data.leagueId.size() >= 1 && data.leagueId.size() <= 128
+        && data.sport is string && data.sport.size() >= 2 && data.sport.size() <= 32
+        && data.homeName is string && data.homeName.size() >= 1 && data.homeName.size() <= 80
+        && data.awayName is string && data.awayName.size() >= 1 && data.awayName.size() <= 80
+        && data.homeScore is number && data.homeScore >= 0
+        && data.awayScore is number && data.awayScore >= 0
+        && data.winner is string && data.winner in ['home', 'away', 'draw']
+        && data.seed is string && data.seed.size() >= 16 && data.seed.size() <= 128
+        && data.seedHash is string && data.seedHash.size() >= 16 && data.seedHash.size() <= 128
+        && data.resultHash is string && data.resultHash.size() >= 16 && data.resultHash.size() <= 128
+        && (!('summary' in data) || (data.summary is string && data.summary.size() <= 1200))
+        && data.isPublic is bool && data.isPublic == true;
+    }
+
+    function isValidMatchSecret(data) {
+      return data.keys().hasAll(['matchId', 'leagueId', 'sport', 'homeName', 'awayName', 'homeScore', 'awayScore', 'winner', 'seedHash', 'resultHash', 'createdAt'])
+        && data.keys().hasOnly(['matchId', 'leagueId', 'sport', 'homeName', 'awayName', 'homeScore', 'awayScore', 'winner', 'periods', 'kickoffAt', 'endsAt', 'seedHash', 'resultHash', 'createdAt'])
+        && isValidId(data.matchId)
+        && data.leagueId is string && data.leagueId.size() >= 1 && data.leagueId.size() <= 128
+        && data.sport is string && data.sport.size() >= 2 && data.sport.size() <= 32
+        && data.homeName is string && data.homeName.size() >= 1 && data.homeName.size() <= 80
+        && data.awayName is string && data.awayName.size() >= 1 && data.awayName.size() <= 80
+        && data.homeScore is number && data.homeScore >= 0
+        && data.awayScore is number && data.awayScore >= 0
+        && data.winner is string && data.winner in ['home', 'away', 'draw']
+        && (!('periods' in data) || (data.periods is list && data.periods.size() <= 10))
+        && (!('kickoffAt' in data) || data.kickoffAt is number)
+        && (!('endsAt' in data) || data.endsAt is number)
+        && data.seedHash is string && data.seedHash.size() >= 16 && data.seedHash.size() <= 128
+        && data.resultHash is string && data.resultHash.size() >= 16 && data.resultHash.size() <= 128;
+    }
+
+    function isValidGiftLog(data) {
+      return data.keys().hasAll(['id', 'targetType', 'targetLabel', 'amount', 'adminUid', 'createdAt'])
+        && data.keys().hasOnly(['id', 'targetType', 'targetUid', 'targetLabel', 'amount', 'note', 'adminUid', 'createdAt'])
+        && isValidId(data.id)
+        && data.targetType is string && data.targetType in ['single', 'all']
+        && (!('targetUid' in data) || (data.targetUid is string && data.targetUid.size() <= 128))
+        && data.targetLabel is string && data.targetLabel.size() >= 1 && data.targetLabel.size() <= 120
+        && data.amount is number && data.amount >= 100 && data.amount <= 10000000
+        && (!('note' in data) || (data.note is string && data.note.size() <= 240))
+        && isValidId(data.adminUid) && data.adminUid == request.auth.uid;
+    }
+
+    function isValidNotification(data) {
+      return data.keys().hasAll(['id', 'uid', 'title', 'body', 'kind', 'read', 'createdAt'])
+        && data.keys().hasOnly(['id', 'uid', 'title', 'body', 'kind', 'read', 'createdAt'])
+        && isValidId(data.id)
+        && isValidId(data.uid)
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 100
+        && data.body is string && data.body.size() >= 1 && data.body.size() <= 400
+        && data.kind is string && data.kind in ['gift', 'bet', 'deposit', 'referral', 'system']
+        && data.read is bool;
+    }
+
+    function isValidReferralCode(data) {
+      return data.keys().hasAll(['code', 'ownerUid', 'ownerName', 'isPublic', 'createdAt'])
+        && data.keys().hasOnly(['code', 'ownerUid', 'ownerName', 'isPublic', 'createdAt'])
+        && data.code is string && data.code.size() >= 4 && data.code.size() <= 24 && data.code.matches('^[A-Z0-9_\\-]+$')
+        && isValidId(data.ownerUid) && data.ownerUid == request.auth.uid
+        && data.ownerName is string && data.ownerName.size() >= 1 && data.ownerName.size() <= 64
+        && data.isPublic is bool && data.isPublic == true;
+    }
+
+    // --- Collection Rules ---
+
+    match /test/connection {
+      allow get: if true;
+    }
+
+    match /referral_codes/{code} {
+      allow get, list: if existing().isPublic == true;
+      allow create: if isValidId(code)
+        && isSignedIn()
+        && isValidReferralCode(incoming())
+        && incoming().code == code
+        && incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+
+    match /admins/{adminId} {
+      allow get: if isValidId(adminId) && (isOwner(adminId) || isAdmin());
+      allow list: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin() || (isSignedIn() && existing().uid == request.auth.uid);
+      allow create: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserAccount(incoming())
+        && incoming().uid == userId
+        && incoming().role == 'user'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserAccount(incoming())
+        && incoming().uid == existing().uid
+        && incoming().role == existing().role
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'updatedAt']);
+      allow delete: if false;
+
+      match /private/{docId} {
+        allow get: if isValidId(userId) && isValidId(docId) && (isOwner(userId) || isAdmin());
+        allow list: if isAdmin() || (isSignedIn() && existing().uid == request.auth.uid);
+        allow create: if isValidId(userId) && isValidId(docId)
+          && isOwner(userId)
+          && (
+            (docId == 'info'
+              && isValidUserPrivateInfo(incoming())
+              && incoming().uid == userId
+              && incoming().cashBalance == 0
+              && incoming().bonusBalance == 0
+              && incoming().giftBalance == 0
+              && incoming().firstDepositClaimed == false
+              && incoming().createdAt == request.time
+              && incoming().updatedAt == request.time) ||
+            (docId == 'prefs'
+              && isValidUserPreferences(incoming())
+              && incoming().uid == userId
+              && incoming().updatedAt == request.time)
+          );
+        allow update: if isValidId(userId) && isValidId(docId)
+          && (
+            (docId == 'info'
+              && isValidUserPrivateInfo(incoming())
+              && incoming().uid == existing().uid
+              && incoming().createdAt == existing().createdAt
+              && incoming().updatedAt == request.time
+              && (
+                (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['giftBalance', 'updatedAt']) && incoming().giftBalance >= existing().giftBalance) ||
+                (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['cashBalance', 'updatedAt']) && incoming().cashBalance >= existing().cashBalance) ||
+                (isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['phone', 'cashBalance', 'bonusBalance', 'giftBalance', 'wageringRequired', 'wageringProgress', 'firstDepositClaimed', 'totalDeposited', 'totalWon', 'referralEarnings', 'updatedAt']))
+              )) ||
+            (docId == 'prefs'
+              && isOwner(userId)
+              && isValidUserPreferences(incoming())
+              && incoming().uid == existing().uid
+              && incoming().updatedAt == request.time)
+          );
+        allow delete: if false;
+      }
+    }
+
+    // Deposits (Malipo PayWay: pending -> successful / failed)
+    match /deposits/{depositId} {
+      allow get: if isValidId(depositId) && (isAdmin() || (isSignedIn() && existing().uid == request.auth.uid));
+      allow list: if isAdmin() || (isSignedIn() && existing().uid == request.auth.uid);
+      allow create: if isValidId(depositId)
+        && isSignedIn()
+        && isValidDeposit(incoming())
+        && incoming().id == depositId
+        && incoming().uid == request.auth.uid
+        && incoming().status == 'pending'
+        && incoming().createdAt == request.time;
+      allow update: if isValidId(depositId)
+        && isSignedIn()
+        && existing().status == 'pending'
+        && (isAdmin() || existing().uid == request.auth.uid)
+        && isValidDeposit(incoming())
+        && incoming().id == existing().id
+        && incoming().uid == existing().uid
+        && incoming().amount == existing().amount
+        && incoming().createdAt == existing().createdAt
+        && incoming().status in ['successful', 'failed']
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'malipopayRef', 'failureReason', 'creditClaimed', 'updatedAt'])
+        && incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    // Withdrawals
+    match /withdrawals/{withdrawalId} {
+      allow get: if isValidId(withdrawalId) && (isAdmin() || (isSignedIn() && existing().uid == request.auth.uid));
+      allow list: if isAdmin() || (isSignedIn() && existing().uid == request.auth.uid);
+      allow create: if isValidId(withdrawalId)
+        && isSignedIn()
+        && isValidWithdrawal(incoming())
+        && incoming().id == withdrawalId
+        && incoming().uid == request.auth.uid
+        && incoming().status == 'pending'
+        && incoming().createdAt == request.time;
+      allow update: if isValidId(withdrawalId)
+        && isAdmin()
+        && existing().status == 'pending'
+        && isValidWithdrawal(incoming())
+        && incoming().id == existing().id
+        && incoming().uid == existing().uid
+        && incoming().displayName == existing().displayName
+        && incoming().amount == existing().amount
+        && incoming().method == existing().method
+        && incoming().phone == existing().phone
+        && incoming().createdAt == existing().createdAt
+        && incoming().status in ['approved', 'rejected']
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'adminNote', 'processedAt'])
+        && incoming().processedAt == request.time;
+      allow delete: if false;
+    }
+
+    // Unified Transaction History Ledger
+    match /transactions/{txId} {
+      allow get: if isValidId(txId) && (isAdmin() || (isSignedIn() && existing().uid == request.auth.uid));
+      allow list: if isAdmin() || (isSignedIn() && existing().uid == request.auth.uid);
+      allow create: if isValidId(txId)
+        && isSignedIn()
+        && isValidTransaction(incoming())
+        && incoming().id == txId
+        && (incoming().uid == request.auth.uid || isAdmin())
+        && incoming().createdAt == request.time;
+      allow update: if isValidId(txId)
+        && isSignedIn()
+        && (isAdmin() || existing().uid == request.auth.uid)
+        && existing().status == 'pending'
+        && isValidTransaction(incoming())
+        && incoming().id == existing().id
+        && incoming().uid == existing().uid
+        && incoming().amount == existing().amount
+        && incoming().type == existing().type
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'detail']);
+      allow delete: if false;
+    }
+
+    // Sportsbook Bets (Supports Settlement + Full & Partial Cash Out)
+    match /bets/{betId} {
+      allow get: if isValidId(betId) && (isAdmin() || (isSignedIn() && existing().uid == request.auth.uid));
+      allow list: if isAdmin() || (isSignedIn() && existing().uid == request.auth.uid);
+      allow create: if isValidId(betId)
+        && isSignedIn()
+        && isValidBet(incoming())
+        && incoming().id == betId
+        && incoming().status == 'pending'
+        && incoming().payout == 0
+        && incoming().createdAt == request.time;
+      allow update: if isValidId(betId)
+        && isSignedIn()
+        && existing().uid == request.auth.uid
+        && existing().status == 'pending'
+        && isValidBet(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'payout', 'cashedOutAmount', 'partialCashoutTotal', 'cashoutCount', 'originalStake', 'stake', 'potentialPayout', 'settledAt', 'cashedOutAt', 'selections']);
+      allow delete: if false;
+    }
+
+    // Sanitized Public Ticket Verification (No PII, Exact Reference Lookup Only)
+    match /public_tickets/{ticketRef} {
+      allow get: if isValidId(ticketRef);
+      allow list: if false;
+      allow create: if isValidId(ticketRef)
+        && isSignedIn()
+        && isValidPublicTicket(incoming())
+        && incoming().ticketRef == ticketRef
+        && incoming().createdAt == request.time;
+      allow update: if isValidId(ticketRef)
+        && isSignedIn()
+        && existing().status == 'pending'
+        && isValidPublicTicket(incoming())
+        && incoming().ticketRef == existing().ticketRef
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'payout', 'cashedOutAmount', 'partialCashoutTotal', 'stake', 'potentialPayout', 'settledAt', 'selections']);
+      allow delete: if false;
+    }
+
+    // Crash Casino Bets
+    match /crash_bets/{betId} {
+      allow get: if isValidId(betId) && (isAdmin() || (isSignedIn() && existing().uid == request.auth.uid));
+      allow list: if isAdmin() || (isSignedIn() && existing().uid == request.auth.uid);
+      allow create: if isValidId(betId)
+        && isSignedIn()
+        && isValidCrashBet(incoming())
+        && incoming().id == betId
+        && incoming().status == 'active'
+        && incoming().createdAt == request.time;
+      allow update: if isValidId(betId)
+        && isSignedIn()
+        && existing().uid == request.auth.uid
+        && existing().status == 'active'
+        && isValidCrashBet(incoming())
+        && incoming().uid == existing().uid
+        && incoming().stake == existing().stake
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'cashoutMultiplier', 'crashPoint', 'payout', 'settledAt'])
+        && incoming().settledAt == request.time;
+      allow delete: if false;
+    }
+
+    // Heads & Tails Coin Flip Bets
+    match /coin_flips/{betId} {
+      allow get: if isValidId(betId) && (isAdmin() || (isSignedIn() && existing().uid == request.auth.uid));
+      allow list: if isAdmin() || (isSignedIn() && existing().uid == request.auth.uid);
+      allow create: if isValidId(betId)
+        && isSignedIn()
+        && isValidCoinFlipBet(incoming())
+        && incoming().id == betId
+        && incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+
+    // Referrals
+    match /referrals/{referralId} {
+      allow get: if isValidId(referralId) && (isAdmin() || (isSignedIn() && (existing().referrerUid == request.auth.uid || existing().referredUid == request.auth.uid)));
+      allow list: if isAdmin() || (isSignedIn() && (existing().referrerUid == request.auth.uid || existing().referredUid == request.auth.uid));
+      allow create: if isValidId(referralId)
+        && isSignedIn()
+        && isValidReferral(incoming())
+        && incoming().id == referralId
+        && incoming().referredUid == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow update: if isValidId(referralId)
+        && isSignedIn()
+        && existing().status == 'pending'
+        && (existing().referredUid == request.auth.uid || existing().referrerUid == request.auth.uid || isAdmin())
+        && isValidReferral(incoming())
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'rewardAmount']);
+      allow delete: if false;
+    }
+
+    // Jackpots
+    match /jackpots/{jackpotId} {
+      allow get, list: if existing().isPublic == true;
+      allow create: if isValidId(jackpotId)
+        && isSignedIn()
+        && isValidJackpot(incoming())
+        && incoming().id == jackpotId
+        && incoming().createdAt == request.time;
+      allow update: if isValidId(jackpotId)
+        && isSignedIn()
+        && existing().status == 'open'
+        && isValidJackpot(incoming())
+        && incoming().createdAt == existing().createdAt
+        && (
+          (incoming().diff(existing()).affectedKeys().hasOnly(['pool']) && incoming().pool >= existing().pool) ||
+          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'results']))
+        );
+      allow delete: if false;
+    }
+
+    // Jackpot Entries
+    match /jackpot_entries/{entryId} {
+      allow get: if isValidId(entryId) && (isAdmin() || (isSignedIn() && existing().uid == request.auth.uid));
+      allow list: if isAdmin() || (isSignedIn() && existing().uid == request.auth.uid);
+      allow create: if isValidId(entryId)
+        && isSignedIn()
+        && isValidJackpotEntry(incoming())
+        && incoming().id == entryId
+        && exists(/databases/$(database)/documents/jackpots/$(incoming().jackpotId))
+        && incoming().createdAt == request.time;
+      allow update: if isValidId(entryId)
+        && isSignedIn()
+        && (existing().uid == request.auth.uid || isAdmin())
+        && existing().status == 'pending'
+        && isValidJackpotEntry(incoming())
+        && incoming().diff(existing()).affectedKeys().hasOnly(['correct', 'payout', 'status']);
+      allow delete: if false;
+    }
+
+    // League Standings
+    match /leagues/{leagueId} {
+      allow get, list: if existing().isPublic == true;
+      allow create: if isValidId(leagueId)
+        && isSignedIn()
+        && isValidLeagueState(incoming())
+        && incoming().id == leagueId
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(leagueId)
+        && isSignedIn()
+        && isValidLeagueState(incoming())
+        && incoming().id == existing().id
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['seasonNumber', 'currentRound', 'standings', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    // Immutable Finished Match Records
+    match /match_records/{matchId} {
+      allow get, list: if existing().isPublic == true;
+      allow create: if isValidId(matchId)
+        && isSignedIn()
+        && isValidMatchRecord(incoming())
+        && incoming().matchId == matchId
+        && incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+
+    // Strictly Read-Only Pre/Post-Match Admin Visibility
+    match /match_secrets/{matchId} {
+      allow get, list: if isAdmin();
+      allow create: if isValidId(matchId)
+        && isSignedIn()
+        && isValidMatchSecret(incoming())
+        && incoming().matchId == matchId
+        && incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+
+    // Admin Gift Money Distribution Logs
+    match /gift_logs/{logId} {
+      allow get, list: if isAdmin();
+      allow create: if isValidId(logId)
+        && isAdmin()
+        && isValidGiftLog(incoming())
+        && incoming().id == logId
+        && incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+
+    // Notifications
+    match /notifications/{notifId} {
+      allow get: if isValidId(notifId) && (isAdmin() || (isSignedIn() && existing().uid == request.auth.uid));
+      allow list: if isAdmin() || (isSignedIn() && existing().uid == request.auth.uid);
+      allow create: if isValidId(notifId)
+        && isSignedIn()
+        && (incoming().uid == request.auth.uid || isAdmin())
+        && isValidNotification(incoming())
+        && incoming().id == notifId
+        && incoming().createdAt == request.time;
+      allow update: if isValidId(notifId)
+        && isSignedIn()
+        && existing().uid == request.auth.uid
+        && isValidNotification(incoming())
+        && incoming().diff(existing()).affectedKeys().hasOnly(['read']);
+      allow delete: if false;
+    }
+  }
+}

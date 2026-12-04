@@ -1,0 +1,8 @@
+{
+  "name": " VieBet — Virtual Sportsbook \u0026 Provably Fair Casino",
+  "description": "Simulated multi-sport virtual sportsbook with 50+ leagues, 100+ betting markets, provably-fair Crash casino, jackpots, referrals, and real-time standings.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
