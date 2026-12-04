@@ -1,6 +1,7 @@
 import { initializeApp } from 'firebase/app';
 import { GoogleAuthProvider, getAuth } from 'firebase/auth';
 import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
+import type { PlatformPaymentSettings } from '../types/viebet';
 
 export const firebaseConfig = {
   projectId: 'gen-lang-client-0842648270',
@@ -23,11 +24,55 @@ googleProvider.setCustomParameters({ prompt: 'select_account' });
 
 export const MIN_DEPOSIT = 1000;
 export const MAX_DEPOSIT = 2000000;
+export const MIN_WITHDRAWAL = 2000;
+export const MAX_WITHDRAWAL = 2000000;
+export const DEFAULT_MAX_WIN = 50000000;
 export const CURRENCY = 'TZS';
 export const ADMIN_EMAIL = 'zbunnymd@gmail.com';
 export const TERMS_VERSION = 'v1.0-simulated';
 export const REFERRAL_REWARD_AMOUNT = 5000;
 export const MALIPOPAY_URL = 'https://app.malipopay.co.tz/pay/payviebet';
+
+export const DEFAULT_PAYMENT_SETTINGS: PlatformPaymentSettings = {
+  id: 'payments',
+  customLimitsEnabled: false,
+  minDeposit: MIN_DEPOSIT,
+  maxDeposit: MAX_DEPOSIT,
+  minWithdrawal: MIN_WITHDRAWAL,
+  maxWithdrawal: MAX_WITHDRAWAL,
+  maxWinAmount: DEFAULT_MAX_WIN,
+  blackSystemEnabled: false,
+  blackSystemPct: 30,
+};
+
+export function getEffectiveLimits(settings?: Partial<PlatformPaymentSettings> | null) {
+  const custom = Boolean(settings?.customLimitsEnabled);
+  const minDeposit = custom
+    ? Math.max(100, Math.round(Number(settings?.minDeposit) || MIN_DEPOSIT))
+    : MIN_DEPOSIT;
+  const maxDeposit = custom
+    ? Math.max(minDeposit, Math.round(Number(settings?.maxDeposit) || MAX_DEPOSIT))
+    : MAX_DEPOSIT;
+  const minWithdrawal = custom
+    ? Math.max(100, Math.round(Number(settings?.minWithdrawal) || MIN_WITHDRAWAL))
+    : MIN_WITHDRAWAL;
+  const maxWithdrawal = custom
+    ? Math.max(minWithdrawal, Math.round(Number(settings?.maxWithdrawal) || MAX_WITHDRAWAL))
+    : MAX_WITHDRAWAL;
+  const maxWinAmount = custom
+    ? Math.max(1000, Math.round(Number(settings?.maxWinAmount) || DEFAULT_MAX_WIN))
+    : DEFAULT_MAX_WIN;
+  return {
+    customLimitsEnabled: custom,
+    minDeposit,
+    maxDeposit,
+    minWithdrawal,
+    maxWithdrawal,
+    maxWinAmount,
+    blackSystemEnabled: Boolean(settings?.blackSystemEnabled),
+    blackSystemPct: Math.min(95, Math.max(1, Math.round(Number(settings?.blackSystemPct) || 30))),
+  };
+}
 
 export const VALIDATION_LIMITS = {
   idPattern: /^[a-zA-Z0-9_-]+$/,

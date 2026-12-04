@@ -56,32 +56,69 @@ export const TransactionHistoryView: React.FC<{ onOpenWallet?: () => void }> = (
   const [filter, setFilter] = useState<TxFilter>('all');
   const [selected, setSelected] = useState<TransactionRecord | null>(null);
 
-  // Merge legacy deposits/withdrawals that predate the unified transactions ledger so nothing is missing
+  // Merge unified transactions with authoritative deposits/withdrawals so status changes (e.g. approved withdrawals) always reflect in Statements
   const mergedTransactions = useMemo(() => {
+    const statusRank = (s: TransactionRecord['status']) =>
+      s === 'approved' || s === 'successful' || s === 'rejected' || s === 'failed' ? 1 : 0;
+
+    const withdrawalByRef = new Map<string, (typeof withdrawals)[number]>();
+    for (const w of withdrawals) {
+      if (w.malipopayRef) withdrawalByRef.set(w.malipopayRef, w);
+      withdrawalByRef.set(w.id, w);
+    }
+
+    const depositByRef = new Map<string, (typeof deposits)[number]>();
+    for (const d of deposits) {
+      if (d.txRef) depositByRef.set(d.txRef, d);
+      if (d.malipopayRef) depositByRef.set(d.malipopayRef, d);
+      depositByRef.set(d.id, d);
+    }
+
     const map = new Map<string, TransactionRecord>();
     for (const tx of transactions) {
-      map.set(tx.reference || tx.id, tx);
+      const key = tx.reference || tx.id;
+      const existing = map.get(key);
+      if (!existing || statusRank(tx.status) >= statusRank(existing.status)) {
+        map.set(key, tx);
+      }
     }
+
     for (const d of deposits) {
       const ref = d.txRef || d.malipopayRef || d.id;
-      if (!map.has(ref)) {
+      const normStatus: TransactionRecord['status'] =
+        d.status === 'completed' ? 'successful' : d.status;
+      const existing = map.get(ref) ?? (d.malipopayRef ? map.get(d.malipopayRef) : undefined);
+      if (!existing) {
         map.set(ref, {
           id: `legacy_${d.id}`,
           uid: d.uid,
           type: 'deposit',
           amount: d.amount,
-          status: d.status === 'completed' ? 'successful' : d.status,
+          status: normStatus,
           reference: ref,
           provider: 'Malipo PayWay',
-          title: 'Malipo PayWay Deposit',
-          detail: d.phone,
+          title:
+            normStatus === 'successful'
+              ? 'Malipo PayWay Deposit Confirmed'
+              : normStatus === 'failed'
+                ? 'Malipo PayWay Deposit Failed'
+                : 'Malipo PayWay Deposit',
+          detail: d.failureReason || d.phone,
           createdAt: d.createdAt,
+        });
+      } else if (statusRank(normStatus) > statusRank(existing.status)) {
+        map.set(existing.reference || ref, {
+          ...existing,
+          status: normStatus,
+          detail: d.failureReason || existing.detail,
         });
       }
     }
+
     for (const w of withdrawals) {
       const ref = w.malipopayRef || w.id;
-      if (!map.has(ref)) {
+      const existing = map.get(ref) || map.get(w.id);
+      if (!existing) {
         map.set(ref, {
           id: `legacy_${w.id}`,
           uid: w.uid,
@@ -90,12 +127,61 @@ export const TransactionHistoryView: React.FC<{ onOpenWallet?: () => void }> = (
           status: w.status,
           reference: ref,
           provider: 'Malipo PayWay',
-          title: 'Malipo PayWay Withdrawal',
-          detail: w.phone,
+          title:
+            w.status === 'approved'
+              ? 'Withdrawal Approved & Paid'
+              : w.status === 'rejected'
+                ? 'Withdrawal Refunded to Wallet'
+                : 'Malipo PayWay Withdrawal',
+          detail: w.adminNote || w.phone,
           createdAt: w.createdAt,
+        });
+      } else {
+        map.set(existing.reference || ref, {
+          ...existing,
+          status: w.status,
+          title:
+            w.status === 'approved'
+              ? 'Withdrawal Approved & Paid'
+              : w.status === 'rejected'
+                ? 'Withdrawal Refunded to Wallet'
+                : existing.title,
+          detail: w.adminNote || existing.detail,
         });
       }
     }
+
+    // Extra pass: guarantee every withdrawal tx entry matches authoritative withdrawal status
+    for (const [k, tx] of map.entries()) {
+      if (tx.type === 'withdrawal') {
+        const w = withdrawalByRef.get(tx.reference) || withdrawalByRef.get(k);
+        if (w && w.status !== tx.status) {
+          map.set(k, {
+            ...tx,
+            status: w.status,
+            title:
+              w.status === 'approved'
+                ? 'Withdrawal Approved & Paid'
+                : w.status === 'rejected'
+                  ? 'Withdrawal Refunded to Wallet'
+                  : tx.title,
+            detail: w.adminNote || tx.detail,
+          });
+        }
+      } else if (tx.type === 'deposit') {
+        const d = depositByRef.get(tx.reference) || depositByRef.get(k);
+        const dNorm = d ? (d.status === 'completed' ? 'successful' : d.status) : null;
+        if (d && dNorm && dNorm !== 'pending' && tx.status === 'pending') {
+          map.set(k, {
+            ...tx,
+            status: dNorm,
+            title: dNorm === 'successful' ? 'Malipo PayWay Deposit Confirmed' : 'Malipo PayWay Deposit Failed',
+            detail: d.failureReason || tx.detail,
+          });
+        }
+      }
+    }
+
     return [...map.values()].sort((a, b) => String(b.id).localeCompare(String(a.id)));
   }, [transactions, deposits, withdrawals]);
 

@@ -85,6 +85,7 @@ export function computeBetMetrics(
   betType: 'single' | 'express' | 'system',
   stake: number,
   oddsList: number[],
+  maxWinAmount?: number,
 ): {
   totalOdds: number;
   winBonusPct: number;
@@ -95,10 +96,21 @@ export function computeBetMetrics(
   vatRate: number;
   vatAmount: number;
   potentialPayout: number;
+  uncappedPotentialPayout: number;
+  cappedByMaxWin: boolean;
   combinationsCount: number;
   systemK: number;
 } {
   const cleanStake = Math.max(0, Math.round(stake));
+  const capPayout = (rawNet: number) => {
+    const capped = Boolean(maxWinAmount && maxWinAmount > 0 && rawNet > maxWinAmount);
+    return {
+      potentialPayout: capped ? Math.round(maxWinAmount!) : rawNet,
+      uncappedPotentialPayout: rawNet,
+      cappedByMaxWin: capped,
+    };
+  };
+
   if (oddsList.length === 0) {
     return {
       totalOdds: 1,
@@ -110,6 +122,8 @@ export function computeBetMetrics(
       vatRate: VAT_RATE,
       vatAmount: 0,
       potentialPayout: 0,
+      uncappedPotentialPayout: 0,
+      cappedByMaxWin: false,
       combinationsCount: 0,
       systemK: 2,
     };
@@ -119,6 +133,7 @@ export function computeBetMetrics(
     const odds = Math.round(oddsList[0] * 100) / 100;
     const baseReturn = Math.round(cleanStake * odds);
     const vat = computeVatBreakdown(cleanStake, baseReturn);
+    const capped = capPayout(vat.netPayout);
     return {
       totalOdds: odds,
       winBonusPct: 0,
@@ -128,7 +143,7 @@ export function computeBetMetrics(
       winningAmount: vat.winningAmount,
       vatRate: vat.vatRate,
       vatAmount: vat.vatAmount,
-      potentialPayout: vat.netPayout,
+      ...capped,
       combinationsCount: 1,
       systemK: 1,
     };
@@ -155,6 +170,7 @@ export function computeBetMetrics(
                 100,
             ) / 100,
           );
+    const capped = capPayout(vat.netPayout);
     return {
       totalOdds,
       winBonusPct: 0,
@@ -164,7 +180,7 @@ export function computeBetMetrics(
       winningAmount: vat.winningAmount,
       vatRate: vat.vatRate,
       vatAmount: vat.vatAmount,
-      potentialPayout: vat.netPayout,
+      ...capped,
       combinationsCount: combos.length,
       systemK,
     };
@@ -176,6 +192,7 @@ export function computeBetMetrics(
   const grossReturn = Math.round(cleanStake * totalOdds * (1 + winBonusPct / 100));
   const winBonusAmount = Math.max(0, grossReturn - baseReturn);
   const vat = computeVatBreakdown(cleanStake, grossReturn);
+  const capped = capPayout(vat.netPayout);
   return {
     totalOdds,
     winBonusPct,
@@ -185,7 +202,7 @@ export function computeBetMetrics(
     winningAmount: vat.winningAmount,
     vatRate: vat.vatRate,
     vatAmount: vat.vatAmount,
-    potentialPayout: vat.netPayout,
+    ...capped,
     combinationsCount: 1,
     systemK: oddsList.length,
   };

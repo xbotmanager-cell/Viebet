@@ -46,6 +46,7 @@
         "totalDeposited": { "type": "number" },
         "totalWon": { "type": "number" },
         "referralEarnings": { "type": "number" },
+        "blackSystemCredit": { "type": "number" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -362,6 +363,25 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["code", "ownerUid", "ownerName", "isPublic", "createdAt"]
+    },
+    "PlatformSettings": {
+      "title": "PlatformSettings",
+      "description": "Admin-configurable payment limits, largest win amount, and Black System mode.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "customLimitsEnabled": { "type": "boolean" },
+        "minDeposit": { "type": "number" },
+        "maxDeposit": { "type": "number" },
+        "minWithdrawal": { "type": "number" },
+        "maxWithdrawal": { "type": "number" },
+        "maxWinAmount": { "type": "number" },
+        "blackSystemEnabled": { "type": "boolean" },
+        "blackSystemPct": { "type": "number" },
+        "updatedBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "customLimitsEnabled", "minDeposit", "maxDeposit", "minWithdrawal", "maxWithdrawal", "maxWinAmount", "blackSystemEnabled", "blackSystemPct", "updatedBy", "updatedAt"]
     }
   },
   "firestore": {
@@ -440,6 +460,10 @@
     "/notifications/{notifId}": {
       "schema": { "$ref": "#/entities/Notification" },
       "description": "Per-user notifications."
+    },
+    "/platform_settings/{settingId}": {
+      "schema": { "$ref": "#/entities/PlatformSettings" },
+      "description": "Admin payment limits, largest win cap, and Black System configuration."
     }
   }
 }

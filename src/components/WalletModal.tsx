@@ -19,7 +19,6 @@ import {
 import { useAuth } from '../context/AuthContext';
 import { useCelebration } from '../context/CelebrationContext';
 import { useLanguage } from '../context/LanguageContext';
-import { MAX_DEPOSIT, MIN_DEPOSIT } from '../lib/firebase';
 import {
   detectTzProvider,
   formatTzDisplayNumber,
@@ -46,6 +45,7 @@ export function WalletModal({ open, initialTab = 'deposit', onClose }: WalletMod
     privateInfo,
     deposits,
     withdrawals,
+    effectiveLimits,
     initMalipoDeposit,
     checkMalipoDepositStatus,
     requestWithdrawal,
@@ -86,6 +86,10 @@ export function WalletModal({ open, initialTab = 'deposit', onClose }: WalletMod
   const [wdPhone, setWdPhone] = useState('');
   const [withdrawalEnabled, setWithdrawalEnabled] = useState(false);
 
+  // Black System 30% Mode state
+  const [blackTargetWd, setBlackTargetWd] = useState('');
+  const [blackSystemUnlock, setBlackSystemUnlock] = useState(false);
+
   const [busy, setBusy] = useState(false);
   const [polling, setPolling] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
@@ -100,6 +104,8 @@ export function WalletModal({ open, initialTab = 'deposit', onClose }: WalletMod
       setFeedback(null);
       setAmountInput('');
       setWdAmount('');
+      setBlackTargetWd('');
+      setBlackSystemUnlock(false);
       if (privateInfo?.phone) {
         setPhoneInput(privateInfo.phone);
         setWdPhone(privateInfo.phone);
@@ -217,12 +223,29 @@ export function WalletModal({ open, initialTab = 'deposit', onClose }: WalletMod
 
   if (!open || !privateInfo) return null;
 
+  const minDeposit = effectiveLimits.minDeposit;
+  const maxDeposit = effectiveLimits.maxDeposit;
+  const minWithdrawal = effectiveLimits.minWithdrawal;
+  const maxWithdrawal = effectiveLimits.maxWithdrawal;
+  const blackEnabled = effectiveLimits.blackSystemEnabled;
+  const blackPct = effectiveLimits.blackSystemPct;
+  const blackCredit = privateInfo.blackSystemCredit ?? 0;
+
+  const effectiveMinDeposit =
+    blackEnabled && blackSystemUnlock ? Math.min(minDeposit, 100) : minDeposit;
+
   const numAmount = Math.round(Number(amountInput) || 0);
-  const canSubmitDeposit = !busy && numAmount >= MIN_DEPOSIT && numAmount <= MAX_DEPOSIT;
+  const canSubmitDeposit =
+    !busy && numAmount >= effectiveMinDeposit && numAmount <= maxDeposit;
   const totalBalance =
     (privateInfo?.cashBalance ?? 0) +
     (privateInfo?.bonusBalance ?? 0) +
     (privateInfo?.giftBalance ?? 0);
+
+  const numWd = Math.round(Number(wdAmount) || 0);
+  const requiredBlackDeposit =
+    blackEnabled && numWd > 0 ? Math.round(numWd * (blackPct / 100)) : 0;
+  const remainingBlackDeposit = Math.max(0, requiredBlackDeposit - blackCredit);
 
   const copyToClipboard = (text: string, key: string) => {
     void navigator.clipboard?.writeText(text);
@@ -234,12 +257,12 @@ export function WalletModal({ open, initialTab = 'deposit', onClose }: WalletMod
     e.preventDefault();
     setFeedback(null);
 
-    if (numAmount < MIN_DEPOSIT || numAmount > MAX_DEPOSIT) {
+    if (numAmount < effectiveMinDeposit || numAmount > maxDeposit) {
       setFeedback({
         type: 'err',
         text: t(
-          `Kiasi lazima kiwe kati ya TSH ${MIN_DEPOSIT.toLocaleString()} na TSH ${MAX_DEPOSIT.toLocaleString()}.`,
-          `Amount must be between TSh ${MIN_DEPOSIT.toLocaleString()} and TSh ${MAX_DEPOSIT.toLocaleString()}.`,
+          `Kiasi lazima kiwe kati ya TSH ${effectiveMinDeposit.toLocaleString()} na TSH ${maxDeposit.toLocaleString()}.`,
+          `Amount must be between TSh ${effectiveMinDeposit.toLocaleString()} and TSh ${maxDeposit.toLocaleString()}.`,
         ),
       });
       return;
@@ -264,6 +287,7 @@ export function WalletModal({ open, initialTab = 'deposit', onClose }: WalletMod
       const init = await initMalipoDeposit({
         amount: numAmount,
         phone: cleanFormattedPhone,
+        blackSystemUnlock: blackEnabled && (blackSystemUnlock || Number(blackTargetWd) > 0),
       });
 
       const checkoutUrl =
@@ -362,24 +386,34 @@ export function WalletModal({ open, initialTab = 'deposit', onClose }: WalletMod
   const handleWithdraw = async (e: React.FormEvent) => {
     e.preventDefault();
     setFeedback(null);
-    const numWd = Math.round(Number(wdAmount) || 0);
+    const wdVal = Math.round(Number(wdAmount) || 0);
 
-    if (numWd < 2000 || numWd > MAX_DEPOSIT) {
+    if (wdVal < minWithdrawal || wdVal > maxWithdrawal) {
       setFeedback({
         type: 'err',
         text: t(
-          `Kiasi cha kutoa lazima kiwe kati ya TSH 2,000 na TSH ${MAX_DEPOSIT.toLocaleString()}.`,
-          `Withdrawal must be between TSh 2,000 and TSh ${MAX_DEPOSIT.toLocaleString()}.`,
+          `Kiasi cha kutoa lazima kiwe kati ya TSH ${minWithdrawal.toLocaleString()} na TSH ${maxWithdrawal.toLocaleString()}.`,
+          `Withdrawal must be between TSh ${minWithdrawal.toLocaleString()} and TSh ${maxWithdrawal.toLocaleString()}.`,
         ),
       });
       return;
     }
-    if (totalBalance < numWd) {
+    if (totalBalance < wdVal) {
       setFeedback({
         type: 'err',
         text: t(
           `Salio halitoshi (Unazo TSH ${totalBalance.toLocaleString()}).`,
           `Insufficient balance (TSh ${totalBalance.toLocaleString()} available).`,
+        ),
+      });
+      return;
+    }
+    if (blackEnabled && remainingBlackDeposit > 0) {
+      setFeedback({
+        type: 'err',
+        text: t(
+          `Mfumo wa Black System umewashwa: Weka ${blackPct}% (TSH ${remainingBlackDeposit.toLocaleString()}) kwanza ili kufungua kutoa kiasi kilichobaki.`,
+          `Black System Mode active: Deposit ${blackPct}% (TSh ${remainingBlackDeposit.toLocaleString()} needed) first to unlock withdrawing the rest.`,
         ),
       });
       return;
@@ -391,15 +425,15 @@ export function WalletModal({ open, initialTab = 'deposit', onClose }: WalletMod
     setBusy(true);
     try {
       await requestWithdrawal({
-        amount: numWd,
+        amount: wdVal,
         phone: cleanFormattedPhone,
       });
       setWdAmount('');
       setFeedback({
         type: 'ok',
         text: t(
-          `Ombi la kutoa TSH ${numWd.toLocaleString()} limetumwa! Hali: Inasubiri Uidhinishaji wa Malipo.`,
-          `Withdrawal request for TSh ${numWd.toLocaleString()} submitted! Status: Waiting Approval.`,
+          `Ombi la kutoa TSH ${wdVal.toLocaleString()} limetumwa! Hali: Inasubiri Uidhinishaji wa Malipo.`,
+          `Withdrawal request for TSh ${wdVal.toLocaleString()} submitted! Status: Waiting Approval.`,
         ),
       });
     } catch (err) {
@@ -680,6 +714,53 @@ export function WalletModal({ open, initialTab = 'deposit', onClose }: WalletMod
                     </div>
                   </div>
 
+                  {/* Black System 30% Deposit Calculator when enabled */}
+                  {blackEnabled && (
+                    <div className="rounded-lg border border-[#9CE800]/30 bg-[#14171A] p-3.5 space-y-2.5">
+                      <div className="flex items-center justify-between gap-2 text-xs">
+                        <span className="font-black text-[#9CE800]">
+                          {t('Mfumo wa Black System (30%)', 'Black System Mode (30%)')}
+                        </span>
+                        <span className="font-mono text-[11px] text-zinc-300">
+                          {t('Salio la 30%:', '30% Credit:')} TSH {blackCredit.toLocaleString()}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-zinc-400">
+                        {t(
+                          `Ingiza kiasi unachotaka kutoa ili mfumo ukokotoe ${blackPct}% ya amana inayohitajika kufungua kutoa kiasi kilichobaki:`,
+                          `Enter the amount you want to withdraw so the system calculates the ${blackPct}% deposit needed to unlock withdrawing the rest:`,
+                        )}
+                      </p>
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="number"
+                          min={minWithdrawal}
+                          max={maxWithdrawal}
+                          value={blackTargetWd}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setBlackTargetWd(val);
+                            const n = Math.round(Number(val) || 0);
+                            if (n > 0) {
+                              const calc30 = Math.round(n * (blackPct / 100));
+                              setAmountInput(String(calc30));
+                              setBlackSystemUnlock(true);
+                            } else {
+                              setBlackSystemUnlock(false);
+                            }
+                          }}
+                          placeholder={t('Kiasi unachotaka kutoa (mf. 100000)', 'Amount wanted to withdraw')}
+                          className="w-full rounded-lg border border-white/15 bg-[#1B1F23] px-3 py-2 font-mono text-xs font-bold text-white focus:border-[#9CE800] focus:outline-none"
+                        />
+                        {Number(blackTargetWd) > 0 && (
+                          <div className="shrink-0 rounded-lg bg-[#9CE800]/15 px-2.5 py-2 font-mono text-[11px] font-black text-[#9CE800]">
+                            30% = TSH {Math.round(Number(blackTargetWd) * (blackPct / 100)).toLocaleString()}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
                   {/* Amount Input (NO pre-amounts, NO preset buttons) */}
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between text-xs">
@@ -698,16 +779,19 @@ export function WalletModal({ open, initialTab = 'deposit', onClose }: WalletMod
                       <input
                         id="dep-amount-input"
                         type="number"
-                        min={MIN_DEPOSIT}
-                        max={MAX_DEPOSIT}
+                        min={effectiveMinDeposit}
+                        max={maxDeposit}
                         value={amountInput}
-                        onChange={(e) => setAmountInput(e.target.value)}
+                        onChange={(e) => {
+                          setAmountInput(e.target.value);
+                          setBlackTargetWd('');
+                        }}
                         className="w-full bg-transparent px-3.5 py-3 font-mono text-base font-bold text-white focus:outline-none"
                       />
                     </div>
 
                     <div className="text-xs font-medium text-zinc-400">
-                      Min: {MIN_DEPOSIT.toLocaleString()}.00, Max: {MAX_DEPOSIT.toLocaleString()}.00
+                      Min: {effectiveMinDeposit.toLocaleString()}.00, Max: {maxDeposit.toLocaleString()}.00
                     </div>
                   </div>
 
@@ -1047,18 +1131,88 @@ export function WalletModal({ open, initialTab = 'deposit', onClose }: WalletMod
                     <input
                       id="wd-amount-input"
                       type="number"
-                      min={2000}
-                      max={Math.max(2000, Math.min(MAX_DEPOSIT, totalBalance))}
+                      min={minWithdrawal}
+                      max={Math.max(minWithdrawal, Math.min(maxWithdrawal, totalBalance))}
                       value={wdAmount}
                       onChange={(e) => setWdAmount(e.target.value)}
                       className="w-full bg-transparent px-3.5 py-3 font-mono text-base font-bold text-white focus:outline-none"
                     />
                   </div>
+                  <div className="text-[11px] font-medium text-zinc-400">
+                    Min: {minWithdrawal.toLocaleString()}.00, Max: {maxWithdrawal.toLocaleString()}.00
+                  </div>
                 </div>
+
+                {/* Black System 30% Rule Breakdown & Quick Deposit Unlock */}
+                {blackEnabled && (
+                  <div className="rounded-xl border border-[#9CE800]/30 bg-[#14171A] p-3.5 space-y-2.5 text-xs">
+                    <div className="flex items-center justify-between">
+                      <span className="font-black text-[#9CE800]">
+                        {t('Mfumo wa Black System Umewashwa (30%)', 'Black System Mode Active (30% Rule)')}
+                      </span>
+                      <span
+                        className={`rounded px-2 py-0.5 text-[10px] font-black uppercase ${
+                          numWd >= minWithdrawal && remainingBlackDeposit === 0
+                            ? 'bg-[#9CE800]/20 text-[#9CE800]'
+                            : 'bg-amber-500/20 text-amber-400'
+                        }`}
+                      >
+                        {numWd >= minWithdrawal && remainingBlackDeposit === 0
+                          ? t('Imefunguliwa', 'Unlocked')
+                          : t(`Amana ${blackPct}%`, `Deposit ${blackPct}%`)}
+                      </span>
+                    </div>
+
+                    <div className="space-y-1 font-mono text-[11px]">
+                      <div className="flex justify-between text-zinc-300">
+                        <span>{t('Kiasi unachotaka kutoa:', 'Amount wanted to withdraw:')}</span>
+                        <span className="font-bold text-white">TSH {numWd.toLocaleString()}</span>
+                      </div>
+                      <div className="flex justify-between text-zinc-300">
+                        <span>{t(`Amana ya ${blackPct}% inayohitajika:`, `Required ${blackPct}% deposit:`)}</span>
+                        <span className="font-bold text-[#9CE800]">TSH {requiredBlackDeposit.toLocaleString()}</span>
+                      </div>
+                      <div className="flex justify-between text-zinc-300">
+                        <span>{t('Salio lako la 30%:', 'Your verified 30% deposit credit:')}</span>
+                        <span className="font-bold text-white">TSH {blackCredit.toLocaleString()}</span>
+                      </div>
+                      <div className="flex justify-between border-t border-white/10 pt-1 text-zinc-200">
+                        <span>{t('Kiasi kilichobaki kuweka:', 'Remaining 30% deposit needed:')}</span>
+                        <span className="font-black text-[#9CE800]">
+                          TSH {remainingBlackDeposit.toLocaleString()}
+                        </span>
+                      </div>
+                    </div>
+
+                    {numWd >= minWithdrawal && remainingBlackDeposit > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAmountInput(String(remainingBlackDeposit));
+                          setBlackTargetWd(String(numWd));
+                          setBlackSystemUnlock(true);
+                          setActiveDeposit(null);
+                          setFeedback(null);
+                          setActiveView('online');
+                        }}
+                        className="w-full rounded-lg bg-[#9CE800] py-2.5 text-xs font-black uppercase tracking-wide text-[#1B2023] hover:brightness-105 cursor-pointer"
+                      >
+                        {t(
+                          `WEKA ${blackPct}% (TSH ${remainingBlackDeposit.toLocaleString()}) KUFUNGUA KUTOA`,
+                          `DEPOSIT ${blackPct}% (TSH ${remainingBlackDeposit.toLocaleString()}) TO UNLOCK`,
+                        )}
+                      </button>
+                    )}
+                  </div>
+                )}
 
                 <button
                   type="submit"
-                  disabled={busy || totalBalance < 2000}
+                  disabled={
+                    busy ||
+                    totalBalance < minWithdrawal ||
+                    (blackEnabled && numWd >= minWithdrawal && remainingBlackDeposit > 0)
+                  }
                   className="w-full rounded-lg bg-[#9CE800] py-3.5 text-sm font-black uppercase tracking-wider text-[#1B2023] hover:brightness-105 disabled:opacity-50 cursor-pointer"
                 >
                   {busy ? t('Inatuma Ombi...', 'Submitting...') : t('TOA PESA', 'WITHDRAW')}
@@ -1080,69 +1234,114 @@ export function WalletModal({ open, initialTab = 'deposit', onClose }: WalletMod
                 </button>
               </div>
 
-              {deposits.length === 0 ? (
+              {deposits.length === 0 && withdrawals.length === 0 ? (
                 <div className="rounded-xl border border-white/10 bg-[#23282C] p-6 text-center text-xs text-zinc-400">
                   {t('Bado huna muamala wowote wa malipo.', 'No payment transactions yet.')}
                 </div>
               ) : (
                 <div className="divide-y divide-white/5 overflow-hidden rounded-xl border border-white/10">
-                  {deposits.slice(0, 12).map((d) => {
-                    const normStatus = d.status === 'completed' ? 'successful' : d.status;
-                    const pInfo = detectTzProvider(d.phone);
-                    return (
-                      <div
-                        key={d.id}
-                        className="flex items-center justify-between gap-3 bg-[#23282C] px-4 py-3 text-xs"
-                      >
-                        <div className="flex items-center gap-2.5 min-w-0">
-                          <ProviderBadge provider={pInfo.key} size="sm" />
-                          <div className="min-w-0">
-                            <div className="truncate font-bold text-white">
-                              {pInfo.name} · {d.txRef || d.id}
+                  {[
+                    ...deposits.map((d) => ({ kind: 'deposit' as const, id: d.id, item: d })),
+                    ...withdrawals.map((w) => ({ kind: 'withdrawal' as const, id: w.id, item: w })),
+                  ]
+                    .sort((a, b) => String(b.id).localeCompare(String(a.id)))
+                    .slice(0, 16)
+                    .map((entry) => {
+                      if (entry.kind === 'deposit') {
+                        const d = entry.item;
+                        const normStatus = d.status === 'completed' ? 'successful' : d.status;
+                        const pInfo = detectTzProvider(d.phone);
+                        return (
+                          <div
+                            key={d.id}
+                            className="flex items-center justify-between gap-3 bg-[#23282C] px-4 py-3 text-xs"
+                          >
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              <ProviderBadge provider={pInfo.key} size="sm" />
+                              <div className="min-w-0">
+                                <div className="truncate font-bold text-white">
+                                  Deposit · {d.txRef || d.id}
+                                </div>
+                                <div className="font-mono text-[11px] text-zinc-400">{d.phone}</div>
+                              </div>
                             </div>
-                            <div className="font-mono text-[11px] text-zinc-400">{d.phone}</div>
+                            <div className="flex shrink-0 items-center gap-2">
+                              <div className="text-right font-mono">
+                                <div className="font-black text-[#9CE800]">+TSH {d.amount.toLocaleString()}</div>
+                                <span
+                                  className={`inline-block rounded px-1.5 py-0.5 text-[10px] font-black uppercase ${
+                                    normStatus === 'successful'
+                                      ? 'bg-[#9CE800]/20 text-[#9CE800]'
+                                      : normStatus === 'failed'
+                                        ? 'bg-rose-500/20 text-rose-400'
+                                        : 'bg-amber-500/20 text-amber-400'
+                                  }`}
+                                >
+                                  {normStatus}
+                                </span>
+                              </div>
+                              {normStatus === 'pending' && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setActiveDeposit({
+                                      depositId: d.id,
+                                      txRef: d.txRef || d.id,
+                                      checkoutUrl: `${MALIPO_BASE_URL}?reference=${encodeURIComponent(d.txRef || d.id)}&amount=${d.amount}&phone=${encodeURIComponent(d.phone)}`,
+                                      amount: d.amount,
+                                      phone: d.phone,
+                                      provider: pInfo,
+                                      status: 'pending',
+                                    });
+                                    setActiveView('online');
+                                  }}
+                                  className="rounded-lg border border-white/10 p-1.5 hover:bg-white/10 cursor-pointer"
+                                  title={t('Fungua / Hakiki', 'Open / Verify')}
+                                >
+                                  <RefreshCw className="h-3.5 w-3.5 text-[#9CE800]" />
+                                </button>
+                              )}
+                            </div>
                           </div>
-                        </div>
-                        <div className="flex shrink-0 items-center gap-2">
-                          <div className="text-right font-mono">
-                            <div className="font-black text-white">TSH {d.amount.toLocaleString()}</div>
+                        );
+                      }
+
+                      const w = entry.item;
+                      const pInfo = detectTzProvider(w.phone);
+                      return (
+                        <div
+                          key={w.id}
+                          className="flex items-center justify-between gap-3 bg-[#23282C] px-4 py-3 text-xs"
+                        >
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <ProviderBadge provider={pInfo.key} size="sm" />
+                            <div className="min-w-0">
+                              <div className="truncate font-bold text-white">
+                                Withdrawal · {w.malipopayRef || w.id}
+                              </div>
+                              <div className="font-mono text-[11px] text-zinc-400">
+                                {w.phone}
+                                {w.adminNote ? ` · ${w.adminNote}` : ''}
+                              </div>
+                            </div>
+                          </div>
+                          <div className="text-right font-mono shrink-0">
+                            <div className="font-black text-white">-TSH {w.amount.toLocaleString()}</div>
                             <span
                               className={`inline-block rounded px-1.5 py-0.5 text-[10px] font-black uppercase ${
-                                normStatus === 'successful'
+                                w.status === 'approved'
                                   ? 'bg-[#9CE800]/20 text-[#9CE800]'
-                                  : normStatus === 'failed'
+                                  : w.status === 'rejected'
                                     ? 'bg-rose-500/20 text-rose-400'
                                     : 'bg-amber-500/20 text-amber-400'
                               }`}
                             >
-                              {normStatus}
+                              {w.status}
                             </span>
                           </div>
-                          {normStatus === 'pending' && (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setActiveDeposit({
-                                  depositId: d.id,
-                                  txRef: d.txRef || d.id,
-                                  checkoutUrl: `${MALIPO_BASE_URL}?reference=${encodeURIComponent(d.txRef || d.id)}&amount=${d.amount}&phone=${encodeURIComponent(d.phone)}`,
-                                  amount: d.amount,
-                                  phone: d.phone,
-                                  provider: pInfo,
-                                  status: 'pending',
-                                });
-                                setActiveView('online');
-                              }}
-                              className="rounded-lg border border-white/10 p-1.5 hover:bg-white/10 cursor-pointer"
-                              title={t('Fungua / Hakiki', 'Open / Verify')}
-                            >
-                              <RefreshCw className="h-3.5 w-3.5 text-[#9CE800]" />
-                            </button>
-                          )}
                         </div>
-                      </div>
-                    );
-                  })}
+                      );
+                    })}
                 </div>
               )}
             </div>

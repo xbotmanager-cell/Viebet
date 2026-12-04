@@ -22,14 +22,15 @@ import {
 } from 'firebase/firestore';
 import {
   ADMIN_EMAIL,
+  DEFAULT_PAYMENT_SETTINGS,
   MAX_DEPOSIT,
-  MIN_DEPOSIT,
   OperationType,
   REFERRAL_REWARD_AMOUNT,
   TERMS_VERSION,
   VALIDATION_LIMITS,
   auth,
   db,
+  getEffectiveLimits,
   googleProvider,
   handleFirestoreError,
 } from '../lib/firebase';
@@ -51,6 +52,7 @@ import type {
   JackpotEntryRecord,
   JackpotPool,
   NotificationRecord,
+  PlatformPaymentSettings,
   ReferralRecord,
   TransactionRecord,
   UserAccount,
@@ -104,6 +106,8 @@ interface AuthContextValue {
   jackpots: JackpotPool[];
   jackpotEntries: JackpotEntryRecord[];
   notifications: NotificationRecord[];
+  paymentSettings: PlatformPaymentSettings;
+  effectiveLimits: ReturnType<typeof getEffectiveLimits>;
   authError: string | null;
   clearAuthError: () => void;
   signInWithGoogle: () => Promise<void>;
@@ -115,11 +119,18 @@ interface AuthContextValue {
     referralCodeInput?: string;
     termsAccepted: boolean;
   }) => Promise<void>;
-  initMalipoDeposit: (params: { amount: number; phone: string }) => Promise<InitDepositResult>;
+  initMalipoDeposit: (params: {
+    amount: number;
+    phone: string;
+    blackSystemUnlock?: boolean;
+  }) => Promise<InitDepositResult>;
   checkMalipoDepositStatus: (deposit: DepositRecord) => Promise<DepositStatusResult>;
   requestWithdrawal: (params: { amount: number; phone: string }) => Promise<void>;
   approveWithdrawal: (w: WithdrawalRecord, adminNote?: string) => Promise<void>;
   rejectWithdrawal: (w: WithdrawalRecord, adminNote?: string) => Promise<void>;
+  updatePaymentSettings: (
+    next: Omit<PlatformPaymentSettings, 'id' | 'updatedBy' | 'updatedAt'>,
+  ) => Promise<void>;
   placeSportsBet: (params: {
     betType: 'single' | 'express' | 'system';
     stake: number;
@@ -209,9 +220,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [jackpots, setJackpots] = useState<JackpotPool[]>([]);
   const [jackpotEntries, setJackpotEntries] = useState<JackpotEntryRecord[]>([]);
   const [notifications, setNotifications] = useState<NotificationRecord[]>([]);
+  const [paymentSettings, setPaymentSettings] = useState<PlatformPaymentSettings>(DEFAULT_PAYMENT_SETTINGS);
   const [authError, setAuthError] = useState<string | null>(null);
 
   const claimingDepositsRef = useRef(new Set<string>());
+  const effectiveLimits = getEffectiveLimits(paymentSettings);
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
@@ -301,6 +314,39 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         setJackpots(rows);
       },
       (err) => handleFirestoreError(err, OperationType.LIST, 'jackpots'),
+    );
+    return () => unsub();
+  }, []);
+
+  // Platform payment / limit / Black System settings listener + backend fallback
+  useEffect(() => {
+    void fetch('/api/payments/settings')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: { settings?: Partial<PlatformPaymentSettings> } | null) => {
+        if (data?.settings) {
+          setPaymentSettings((prev) => ({
+            ...prev,
+            ...data.settings,
+            id: 'payments',
+          }));
+        }
+      })
+      .catch(() => undefined);
+
+    const unsub = onSnapshot(
+      doc(db, 'platform_settings', 'payments'),
+      (snap) => {
+        if (!snap.exists()) return;
+        const d = snap.data() as Partial<PlatformPaymentSettings>;
+        setPaymentSettings({
+          ...DEFAULT_PAYMENT_SETTINGS,
+          ...d,
+          id: 'payments',
+        });
+      },
+      () => {
+        // fallback already fetched from /api/payments/settings
+      },
     );
     return () => unsub();
   }, []);
@@ -594,6 +640,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           totalDeposited: 0,
           totalWon: 0,
           referralEarnings: 0,
+          blackSystemCredit: 0,
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
@@ -646,11 +693,25 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   // Malipo PayWay Only Deposit Initiation — NEVER credits balance without verified backend callback
   const initMalipoDeposit = useCallback(
-    async ({ amount, phone }: { amount: number; phone: string }): Promise<InitDepositResult> => {
+    async ({
+      amount,
+      phone,
+      blackSystemUnlock = false,
+    }: {
+      amount: number;
+      phone: string;
+      blackSystemUnlock?: boolean;
+    }): Promise<InitDepositResult> => {
       if (!firebaseUser || !privateInfo) throw new Error('Complete registration first.');
       const cleanAmount = Math.round(amount);
-      if (cleanAmount < MIN_DEPOSIT || cleanAmount > MAX_DEPOSIT) {
-        throw new Error(`Deposit must be between TSh ${MIN_DEPOSIT.toLocaleString()} and TSh ${MAX_DEPOSIT.toLocaleString()}.`);
+      const minAllowed =
+        blackSystemUnlock && effectiveLimits.blackSystemEnabled
+          ? Math.min(effectiveLimits.minDeposit, 100)
+          : effectiveLimits.minDeposit;
+      if (cleanAmount < minAllowed || cleanAmount > effectiveLimits.maxDeposit) {
+        throw new Error(
+          `Deposit must be between TSh ${minAllowed.toLocaleString()} and TSh ${effectiveLimits.maxDeposit.toLocaleString()}.`,
+        );
       }
       const cleanPhone = (phone.trim() || privateInfo.phone).slice(0, 24);
       if (!VALIDATION_LIMITS.phonePattern.test(cleanPhone)) {
@@ -667,7 +728,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${token}`,
         },
-        body: JSON.stringify({ amount: cleanAmount, phone: cleanPhone, depositId: depId }),
+        body: JSON.stringify({
+          amount: cleanAmount,
+          phone: cleanPhone,
+          depositId: depId,
+          blackSystemPurpose: Boolean(blackSystemUnlock),
+        }),
       });
 
       const initData = (await initRes.json().catch(() => ({}))) as {
@@ -718,7 +784,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         bonusPreview,
       };
     },
-    [firebaseUser, privateInfo, getAuthToken, writeTransaction],
+    [
+      firebaseUser,
+      privateInfo,
+      effectiveLimits.minDeposit,
+      effectiveLimits.maxDeposit,
+      effectiveLimits.blackSystemEnabled,
+      getAuthToken,
+      writeTransaction,
+    ],
   );
 
   // Polls / verifies Malipo PayWay status on the backend; ONLY credits wallet if server returns verified creditProof
@@ -799,6 +873,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           if (!claimRes.ok) {
             return { txRef, status: 'successful', amount: deposit.amount, malipopayRef: data.malipopayRef };
           }
+          const claimData = (await claimRes.json().catch(() => ({}))) as {
+            blackSystemCredit?: number;
+          };
 
           let grantedBonus = 0;
           await runTransaction(db, async (tx) => {
@@ -812,6 +889,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
             grantedBonus = getFirstDepositBonus(deposit.amount, pCur.firstDepositClaimed);
             const currentAvail = (pCur.cashBalance ?? 0) + (pCur.bonusBalance ?? 0) + (pCur.giftBalance ?? 0);
+            const nextBlackCredit = effectiveLimits.blackSystemEnabled
+              ? Math.max((pCur.blackSystemCredit ?? 0) + deposit.amount, claimData.blackSystemCredit ?? 0)
+              : (pCur.blackSystemCredit ?? 0);
 
             tx.update(depRef, {
               status: 'successful',
@@ -826,6 +906,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
               wageringRequired: 0,
               firstDepositClaimed: true,
               totalDeposited: (pCur.totalDeposited ?? 0) + deposit.amount,
+              blackSystemCredit: nextBlackCredit,
               updatedAt: serverTimestamp(),
             });
           });
@@ -886,7 +967,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         creditClaimed: data.creditClaimed,
       };
     },
-    [firebaseUser, privateInfo, getAuthToken, writeTransaction, triggerCelebration],
+    [
+      firebaseUser,
+      privateInfo,
+      effectiveLimits.blackSystemEnabled,
+      getAuthToken,
+      writeTransaction,
+      triggerCelebration,
+    ],
   );
 
   // Global Auto-Verify: automatically polls backend & claims any pending Malipo PayWay deposits
@@ -922,12 +1010,24 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     async ({ amount, phone }: { amount: number; phone: string }) => {
       if (!firebaseUser || !account || !privateInfo) throw new Error('Complete registration first.');
       const cleanAmount = Math.round(amount);
-      if (cleanAmount < 2000 || cleanAmount > MAX_DEPOSIT) {
-        throw new Error(`Withdrawal must be between TSh 2,000 and TSh ${MAX_DEPOSIT.toLocaleString()}.`);
+      if (cleanAmount < effectiveLimits.minWithdrawal || cleanAmount > effectiveLimits.maxWithdrawal) {
+        throw new Error(
+          `Withdrawal must be between TSh ${effectiveLimits.minWithdrawal.toLocaleString()} and TSh ${effectiveLimits.maxWithdrawal.toLocaleString()}.`,
+        );
       }
       const cleanPhone = (phone.trim() || privateInfo.phone).slice(0, 24);
       if (!VALIDATION_LIMITS.phonePattern.test(cleanPhone)) {
         throw new Error('Enter a valid Malipo PayWay payout phone number.');
+      }
+
+      const required30 = effectiveLimits.blackSystemEnabled
+        ? Math.round(cleanAmount * (effectiveLimits.blackSystemPct / 100))
+        : 0;
+      if (required30 > 0 && (privateInfo.blackSystemCredit ?? 0) < required30) {
+        const remaining = required30 - (privateInfo.blackSystemCredit ?? 0);
+        throw new Error(
+          `Black System Mode: Deposit ${effectiveLimits.blackSystemPct}% (TSh ${remaining.toLocaleString()} more needed) before withdrawing.`,
+        );
       }
 
       const token = await getAuthToken();
@@ -944,6 +1044,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       const initData = (await initRes.json().catch(() => ({}))) as {
         txRef?: string;
         error?: string;
+        requiredBlackSystemDeposit?: number;
       };
       if (!initRes.ok || !initData.txRef) {
         throw new Error(initData.error || 'Unable to submit Malipo PayWay withdrawal.');
@@ -958,11 +1059,18 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           const cur = pSnap.data() as UserPrivateInfo;
           const avail = (cur.cashBalance ?? 0) + (cur.bonusBalance ?? 0) + (cur.giftBalance ?? 0);
           if (avail < cleanAmount) throw new Error('Insufficient wallet balance for withdrawal.');
+          const currentBlackCredit = cur.blackSystemCredit ?? 0;
+          if (required30 > 0 && currentBlackCredit < required30) {
+            throw new Error(
+              `Black System Mode: Deposit ${effectiveLimits.blackSystemPct}% (TSh ${(required30 - currentBlackCredit).toLocaleString()} more needed) first.`,
+            );
+          }
 
           tx.update(privRef, {
             cashBalance: avail - cleanAmount,
             bonusBalance: 0,
             giftBalance: 0,
+            blackSystemCredit: required30 > 0 ? Math.max(0, currentBlackCredit - required30) : currentBlackCredit,
             updatedAt: serverTimestamp(),
           });
           tx.set(doc(db, 'withdrawals', wId), {
@@ -977,8 +1085,31 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             createdAt: serverTimestamp(),
           });
         });
+
+        await fetch('/api/payments/malipopay/withdraw/commit', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ txRef: initData.txRef }),
+        }).catch(() => undefined);
       } catch (err) {
-        if (err instanceof Error && err.message.includes('Insufficient')) throw err;
+        await fetch('/api/payments/malipopay/withdraw/rollback', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ txRef: initData.txRef }),
+        }).catch(() => undefined);
+
+        if (
+          err instanceof Error &&
+          (err.message.includes('Insufficient') || err.message.includes('Black System'))
+        ) {
+          throw err;
+        }
         handleFirestoreError(err, OperationType.CREATE, `withdrawals/${wId}`);
       }
 
@@ -1008,29 +1139,67 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         // non-blocking
       }
     },
-    [firebaseUser, account, privateInfo, getAuthToken, writeTransaction],
+    [
+      firebaseUser,
+      account,
+      privateInfo,
+      effectiveLimits.minWithdrawal,
+      effectiveLimits.maxWithdrawal,
+      effectiveLimits.blackSystemEnabled,
+      effectiveLimits.blackSystemPct,
+      getAuthToken,
+      writeTransaction,
+    ],
   );
 
   const approveWithdrawal = useCallback(
     async (w: WithdrawalRecord, adminNote?: string) => {
       if (!firebaseUser || !isAdmin) throw new Error('Admin access required.');
       const note = adminNote?.trim().slice(0, VALIDATION_LIMITS.noteMax) || 'Paid via Malipo PayWay.';
+      const targetRef = w.malipopayRef || w.id;
       try {
         await updateDoc(doc(db, 'withdrawals', w.id), {
           status: 'approved',
           adminNote: note,
           processedAt: serverTimestamp(),
         });
-        await writeTransaction({
-          uid: w.uid,
-          type: 'withdrawal',
-          amount: w.amount,
-          status: 'approved',
-          reference: w.malipopayRef || w.id,
-          provider: 'Malipo PayWay',
-          title: 'Withdrawal Approved & Paid',
-          detail: note,
-        });
+
+        // Update original pending withdrawal transaction(s) in-place so Statements reflect 'approved'
+        let updatedExisting = false;
+        try {
+          const txSnap = await getDocs(query(collection(db, 'transactions'), where('uid', '==', w.uid)));
+          for (const d of txSnap.docs) {
+            const txData = d.data() as TransactionRecord;
+            if (
+              txData.type === 'withdrawal' &&
+              txData.status === 'pending' &&
+              (txData.reference === targetRef || txData.reference === w.id)
+            ) {
+              await updateDoc(doc(db, 'transactions', d.id), {
+                status: 'approved',
+                title: 'Withdrawal Approved & Paid',
+                detail: note,
+              });
+              updatedExisting = true;
+            }
+          }
+        } catch {
+          // fallback to writing an approved entry if lookup fails
+        }
+
+        if (!updatedExisting) {
+          await writeTransaction({
+            uid: w.uid,
+            type: 'withdrawal',
+            amount: w.amount,
+            status: 'approved',
+            reference: targetRef,
+            provider: 'Malipo PayWay',
+            title: 'Withdrawal Approved & Paid',
+            detail: note,
+          });
+        }
+
         const notifId = makeId('ntf');
         await setDoc(doc(db, 'notifications', notifId), {
           id: notifId,
@@ -1052,6 +1221,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     async (w: WithdrawalRecord, adminNote?: string) => {
       if (!firebaseUser || !isAdmin) throw new Error('Admin access required.');
       const note = adminNote?.trim().slice(0, VALIDATION_LIMITS.noteMax) || 'Returned to Wallet.';
+      const targetRef = w.malipopayRef || w.id;
       try {
         await runTransaction(db, async (tx) => {
           const privRef = doc(db, 'users', w.uid, 'private', 'info');
@@ -1070,16 +1240,40 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           });
         });
 
-        await writeTransaction({
-          uid: w.uid,
-          type: 'withdrawal',
-          amount: w.amount,
-          status: 'rejected',
-          reference: w.malipopayRef || w.id,
-          provider: 'Malipo PayWay',
-          title: 'Withdrawal Refunded to Wallet',
-          detail: note,
-        });
+        let updatedExisting = false;
+        try {
+          const txSnap = await getDocs(query(collection(db, 'transactions'), where('uid', '==', w.uid)));
+          for (const d of txSnap.docs) {
+            const txData = d.data() as TransactionRecord;
+            if (
+              txData.type === 'withdrawal' &&
+              txData.status === 'pending' &&
+              (txData.reference === targetRef || txData.reference === w.id)
+            ) {
+              await updateDoc(doc(db, 'transactions', d.id), {
+                status: 'rejected',
+                title: 'Withdrawal Refunded to Wallet',
+                detail: note,
+              });
+              updatedExisting = true;
+            }
+          }
+        } catch {
+          // fallback below
+        }
+
+        if (!updatedExisting) {
+          await writeTransaction({
+            uid: w.uid,
+            type: 'withdrawal',
+            amount: w.amount,
+            status: 'rejected',
+            reference: targetRef,
+            provider: 'Malipo PayWay',
+            title: 'Withdrawal Refunded to Wallet',
+            detail: note,
+          });
+        }
 
         const notifId = makeId('ntf');
         await setDoc(doc(db, 'notifications', notifId), {
@@ -1096,6 +1290,56 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }
     },
     [firebaseUser, isAdmin, writeTransaction],
+  );
+
+  const updatePaymentSettings = useCallback(
+    async (next: Omit<PlatformPaymentSettings, 'id' | 'updatedBy' | 'updatedAt'>) => {
+      if (!firebaseUser || !isAdmin) throw new Error('Admin access required.');
+      const token = await getAuthToken();
+      if (!token) throw new Error('Session expired.');
+
+      const res = await fetch('/api/admin/payments/settings', {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify(next),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        error?: string;
+        settings?: PlatformPaymentSettings;
+      };
+      if (!res.ok) {
+        throw new Error(data.error || 'Failed to save payment settings.');
+      }
+
+      const firestorePayload = {
+        id: 'payments',
+        customLimitsEnabled: Boolean(next.customLimitsEnabled),
+        minDeposit: Math.round(next.minDeposit),
+        maxDeposit: Math.round(next.maxDeposit),
+        minWithdrawal: Math.round(next.minWithdrawal),
+        maxWithdrawal: Math.round(next.maxWithdrawal),
+        maxWinAmount: Math.round(next.maxWinAmount),
+        blackSystemEnabled: Boolean(next.blackSystemEnabled),
+        blackSystemPct: Math.min(95, Math.max(1, Math.round(next.blackSystemPct || 30))),
+        updatedBy: firebaseUser.uid,
+        updatedAt: serverTimestamp(),
+      };
+
+      try {
+        await setDoc(doc(db, 'platform_settings', 'payments'), firestorePayload);
+      } catch (err) {
+        handleFirestoreError(err, OperationType.WRITE, 'platform_settings/payments');
+      }
+
+      setPaymentSettings({
+        ...firestorePayload,
+        updatedAt: Date.now(),
+      });
+    },
+    [firebaseUser, isAdmin, getAuthToken],
   );
 
   const deductWallet = useCallback(
@@ -1201,6 +1445,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         betType,
         cleanStake,
         selections.map((s) => s.odds),
+        effectiveLimits.maxWinAmount,
       );
       const betId = `VB_${Date.now().toString(36).toUpperCase()}_${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
       const cleanSelections: BetSelectionItem[] = selections.map((s) => ({ ...s, result: 'pending' }));
@@ -1290,7 +1535,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
       return newBet;
     },
-    [firebaseUser, privateInfo, deductWallet, creditWallet, getAuthToken, triggerCelebration],
+    [
+      firebaseUser,
+      privateInfo,
+      effectiveLimits.maxWinAmount,
+      deductWallet,
+      creditWallet,
+      getAuthToken,
+      triggerCelebration,
+    ],
   );
 
   const settlePendingBets = useCallback(async () => {
@@ -1379,7 +1632,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         }
         if (winningCombos > 0) {
           status = 'won';
-          payout = computeVatBreakdown(bet.stake, Math.round(sysPayout)).netPayout;
+          payout = Math.min(
+            effectiveLimits.maxWinAmount,
+            computeVatBreakdown(bet.stake, Math.round(sysPayout)).netPayout,
+          );
         }
       } else if (!anyLost) {
         if (wonCount === 0) {
@@ -1389,7 +1645,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           status = 'won';
           const winBonusPct = bet.betType === 'express' ? getWinBonusPercent(wonCount) : 0;
           const grossPayout = Math.round(bet.stake * effectiveOdds * (1 + winBonusPct / 100));
-          payout = computeVatBreakdown(bet.stake, grossPayout).netPayout;
+          payout = Math.min(
+            effectiveLimits.maxWinAmount,
+            computeVatBreakdown(bet.stake, grossPayout).netPayout,
+          );
         }
       }
 
@@ -1443,7 +1702,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         handleFirestoreError(err, OperationType.UPDATE, `bets/${bet.id}`);
       }
     }
-  }, [firebaseUser, privateInfo, bets, creditWallet, writeTransaction, triggerCelebration, syncPublicTicket]);
+  }, [
+    firebaseUser,
+    privateInfo,
+    bets,
+    effectiveLimits.maxWinAmount,
+    creditWallet,
+    writeTransaction,
+    triggerCelebration,
+    syncPublicTicket,
+  ]);
 
   const cashOutBet = useCallback(
     async ({
@@ -1634,19 +1902,20 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const cashoutCrashBet = useCallback(
     async (betId: string, multiplier: number, payout: number) => {
+      const cappedPayout = Math.min(effectiveLimits.maxWinAmount, Math.max(0, Math.round(payout)));
       try {
         await updateDoc(doc(db, 'crash_bets', betId), {
           status: 'cashed_out',
           cashoutMultiplier: multiplier,
-          payout,
+          payout: cappedPayout,
           settledAt: serverTimestamp(),
         });
-        await creditWallet(payout, true);
+        await creditWallet(cappedPayout, true);
         if (firebaseUser) {
           await writeTransaction({
             uid: firebaseUser.uid,
             type: 'cashout',
-            amount: payout,
+            amount: cappedPayout,
             status: 'successful',
             reference: betId,
             provider: 'Aviator Crash',
@@ -1657,7 +1926,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         handleFirestoreError(err, OperationType.UPDATE, `crash_bets/${betId}`);
       }
     },
-    [creditWallet, firebaseUser, writeTransaction],
+    [creditWallet, effectiveLimits.maxWinAmount, firebaseUser, writeTransaction],
   );
 
   const markCrashBetLost = useCallback(async (betId: string, crashPoint: number) => {
@@ -1701,6 +1970,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         seedHash: string;
       };
 
+      const cappedPayout = result.won
+        ? Math.min(effectiveLimits.maxWinAmount, Math.max(0, Math.round(result.payout)))
+        : 0;
       const betId = makeId('cf');
       const record: CoinFlipBetRecord = {
         id: betId,
@@ -1711,7 +1983,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         balanceType: 'cash',
         multiplier: result.multiplier,
         won: result.won,
-        payout: result.payout,
+        payout: cappedPayout,
         seedHash: result.seedHash,
         seed: result.seed,
       };
@@ -1721,12 +1993,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           ...record,
           createdAt: serverTimestamp(),
         });
-        if (result.won && result.payout > 0) {
-          await creditWallet(result.payout, true);
+        if (result.won && cappedPayout > 0) {
+          await creditWallet(cappedPayout, true);
           await writeTransaction({
             uid: firebaseUser.uid,
             type: 'winning',
-            amount: result.payout,
+            amount: cappedPayout,
             status: 'successful',
             reference: betId,
             provider: 'Heads & Tails',
@@ -1738,7 +2010,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }
       return record;
     },
-    [firebaseUser, privateInfo, deductWallet, creditWallet, writeTransaction],
+    [firebaseUser, privateInfo, effectiveLimits.maxWinAmount, deductWallet, creditWallet, writeTransaction],
   );
 
   const deductCasinoStake = useCallback(
@@ -1756,7 +2028,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const creditCasinoPayout = useCallback(
     async (payout: number) => {
       if (!firebaseUser || !privateInfo || payout <= 0) return;
-      const clean = Math.round(payout);
+      const clean = Math.min(effectiveLimits.maxWinAmount, Math.round(payout));
       await creditWallet(clean, true);
       await writeTransaction({
         uid: firebaseUser.uid,
@@ -1768,7 +2040,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         title: 'Casino Win Credited',
       });
     },
-    [firebaseUser, privateInfo, creditWallet, writeTransaction],
+    [firebaseUser, privateInfo, effectiveLimits.maxWinAmount, creditWallet, writeTransaction],
   );
 
   const enterJackpot = useCallback(
@@ -2137,6 +2409,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         jackpots,
         jackpotEntries,
         notifications,
+        paymentSettings,
+        effectiveLimits,
         authError,
         clearAuthError,
         signInWithGoogle,
@@ -2148,6 +2422,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         requestWithdrawal,
         approveWithdrawal,
         rejectWithdrawal,
+        updatePaymentSettings,
         placeSportsBet,
         settlePendingBets,
         cashOutBet,

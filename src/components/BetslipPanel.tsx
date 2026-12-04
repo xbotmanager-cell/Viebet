@@ -160,8 +160,15 @@ export function BetslipPanel({
   mobileOpen = false,
   onCloseMobile,
 }: BetslipPanelProps) {
-  const { firebaseUser, privateInfo, bets, signInWithGoogle, placeSportsBet, settlePendingBets } =
-    useAuth();
+  const {
+    firebaseUser,
+    privateInfo,
+    bets,
+    effectiveLimits,
+    signInWithGoogle,
+    placeSportsBet,
+    settlePendingBets,
+  } = useAuth();
   const { t } = useLanguage();
   const [panelTab, setPanelTab] = useState<'slip' | 'history'>('slip');
   const [betType, setBetType] = useState<'single' | 'express' | 'system'>('express');
@@ -278,8 +285,9 @@ export function BetslipPanel({
         effectiveType,
         numStake,
         activeSelections.map((s) => s.odds),
+        effectiveLimits.maxWinAmount,
       ),
-    [effectiveType, numStake, activeSelections],
+    [effectiveType, numStake, activeSelections, effectiveLimits.maxWinAmount],
   );
 
   const nextBonusPct = getWinBonusPercent(Math.max(3, selections.length + 1));
@@ -1075,6 +1083,12 @@ export function BetslipPanel({
                       TSH {metrics.potentialPayout.toLocaleString()}
                     </span>
                   </div>
+                  {metrics.cappedByMaxWin && (
+                    <div className="flex items-center justify-between text-[10px] font-bold text-[#9CE800]">
+                      <span>{t('Max Win Limit Applied:', 'Kikomo cha Ushindi Mkubwa:')}</span>
+                      <span className="font-mono">TSH {effectiveLimits.maxWinAmount.toLocaleString()}</span>
+                    </div>
+                  )}
                 </div>
 
                 {msg && (

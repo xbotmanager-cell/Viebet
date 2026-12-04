@@ -50,6 +50,8 @@ const EPOCH_BASE_MS = Date.UTC(2026, 0, 1, 0, 0, 0);
 const BOOKING_STORE_PATH = path.resolve(process.cwd(), '.viebet_booking_codes.json');
 const PAYMENT_STORE_PATH = path.resolve(process.cwd(), '.viebet_payments.json');
 const TICKET_STORE_PATH = path.resolve(process.cwd(), '.viebet_tickets.json');
+const PAYMENT_SETTINGS_PATH = path.resolve(process.cwd(), '.viebet_payment_settings.json');
+const BLACK_SYSTEM_STORE_PATH = path.resolve(process.cwd(), '.viebet_black_system.json');
 
 // Real-world standard match kickoff slots (EAT UTC+3) — strictly clean :00, :30, :45 minutes
 const WORLD_SLOTS_FOOTBALL: readonly [number, number][] = [
@@ -1308,6 +1310,127 @@ async function bootstrap() {
   initLeagues();
   initCrash();
   setInterval(tickLeagues, 5000);
+
+  // --- Configurable Payment / Win Limits & Black System Mode ----------------
+  interface ServerPaymentSettings {
+    customLimitsEnabled: boolean;
+    minDeposit: number;
+    maxDeposit: number;
+    minWithdrawal: number;
+    maxWithdrawal: number;
+    maxWinAmount: number;
+    blackSystemEnabled: boolean;
+    blackSystemPct: number;
+    updatedAt: number;
+  }
+
+  const DEFAULT_PAYMENT_SETTINGS: ServerPaymentSettings = {
+    customLimitsEnabled: false,
+    minDeposit: 1000,
+    maxDeposit: 2_000_000,
+    minWithdrawal: 2000,
+    maxWithdrawal: 2_000_000,
+    maxWinAmount: 50_000_000,
+    blackSystemEnabled: false,
+    blackSystemPct: 30,
+    updatedAt: 0,
+  };
+
+  let paymentSettings: ServerPaymentSettings = { ...DEFAULT_PAYMENT_SETTINGS };
+  try {
+    if (fs.existsSync(PAYMENT_SETTINGS_PATH)) {
+      const saved = JSON.parse(fs.readFileSync(PAYMENT_SETTINGS_PATH, 'utf8')) as Partial<ServerPaymentSettings>;
+      if (saved && typeof saved === 'object') {
+        paymentSettings = {
+          ...DEFAULT_PAYMENT_SETTINGS,
+          customLimitsEnabled: Boolean(saved.customLimitsEnabled),
+          minDeposit: Number.isFinite(Number(saved.minDeposit))
+            ? Math.max(100, Math.round(Number(saved.minDeposit)))
+            : DEFAULT_PAYMENT_SETTINGS.minDeposit,
+          maxDeposit: Number.isFinite(Number(saved.maxDeposit))
+            ? Math.max(100, Math.round(Number(saved.maxDeposit)))
+            : DEFAULT_PAYMENT_SETTINGS.maxDeposit,
+          minWithdrawal: Number.isFinite(Number(saved.minWithdrawal))
+            ? Math.max(100, Math.round(Number(saved.minWithdrawal)))
+            : DEFAULT_PAYMENT_SETTINGS.minWithdrawal,
+          maxWithdrawal: Number.isFinite(Number(saved.maxWithdrawal))
+            ? Math.max(100, Math.round(Number(saved.maxWithdrawal)))
+            : DEFAULT_PAYMENT_SETTINGS.maxWithdrawal,
+          maxWinAmount: Number.isFinite(Number(saved.maxWinAmount))
+            ? Math.max(1000, Math.round(Number(saved.maxWinAmount)))
+            : DEFAULT_PAYMENT_SETTINGS.maxWinAmount,
+          blackSystemEnabled: Boolean(saved.blackSystemEnabled),
+          blackSystemPct: Number.isFinite(Number(saved.blackSystemPct))
+            ? Math.min(95, Math.max(1, Math.round(Number(saved.blackSystemPct))))
+            : 30,
+          updatedAt: Number(saved.updatedAt) || 0,
+        };
+      }
+    }
+  } catch {
+    // ignore corrupt cache
+  }
+
+  function persistPaymentSettings() {
+    try {
+      fs.writeFileSync(PAYMENT_SETTINGS_PATH, JSON.stringify(paymentSettings));
+    } catch {
+      // non-fatal
+    }
+  }
+
+  function getEffectivePaymentLimits() {
+    const custom = paymentSettings.customLimitsEnabled;
+    const minDep = custom ? paymentSettings.minDeposit : DEFAULT_PAYMENT_SETTINGS.minDeposit;
+    const maxDep = custom
+      ? Math.max(minDep, paymentSettings.maxDeposit)
+      : DEFAULT_PAYMENT_SETTINGS.maxDeposit;
+    const minWd = custom ? paymentSettings.minWithdrawal : DEFAULT_PAYMENT_SETTINGS.minWithdrawal;
+    const maxWd = custom
+      ? Math.max(minWd, paymentSettings.maxWithdrawal)
+      : DEFAULT_PAYMENT_SETTINGS.maxWithdrawal;
+    const maxWin = custom ? paymentSettings.maxWinAmount : DEFAULT_PAYMENT_SETTINGS.maxWinAmount;
+    return {
+      customLimitsEnabled: custom,
+      minDeposit: minDep,
+      maxDeposit: maxDep,
+      minWithdrawal: minWd,
+      maxWithdrawal: maxWd,
+      maxWinAmount: maxWin,
+      blackSystemEnabled: paymentSettings.blackSystemEnabled,
+      blackSystemPct: paymentSettings.blackSystemPct || 30,
+    };
+  }
+
+  const blackSystemCredits = new Map<string, number>();
+  const pendingBlackSystemReservations = new Map<
+    string,
+    { uid: string; amount: number; createdAt: number }
+  >();
+  try {
+    if (fs.existsSync(BLACK_SYSTEM_STORE_PATH)) {
+      const savedCredits = JSON.parse(
+        fs.readFileSync(BLACK_SYSTEM_STORE_PATH, 'utf8'),
+      ) as Record<string, number>;
+      for (const [uidKey, val] of Object.entries(savedCredits || {})) {
+        if (typeof val === 'number' && Number.isFinite(val) && val >= 0) {
+          blackSystemCredits.set(uidKey, Math.round(val));
+        }
+      }
+    }
+  } catch {
+    // ignore corrupt cache
+  }
+
+  function persistBlackSystemCredits() {
+    try {
+      const obj: Record<string, number> = {};
+      for (const [k, v] of blackSystemCredits.entries()) obj[k] = v;
+      fs.writeFileSync(BLACK_SYSTEM_STORE_PATH, JSON.stringify(obj));
+    } catch {
+      // non-fatal
+    }
+  }
   setInterval(tickCrash, 80);
 
   const app = express();
@@ -2047,7 +2170,7 @@ async function bootstrap() {
     }
     const mult = crashState.currentMultiplier;
     bet.cashedOutAt = mult;
-    bet.payout = Math.round(bet.stake * mult);
+    bet.payout = Math.min(getEffectivePaymentLimits().maxWinAmount, Math.round(bet.stake * mult));
     res.json({ ok: true, multiplier: mult, payout: bet.payout });
   });
 
@@ -2080,7 +2203,9 @@ async function bootstrap() {
     const outcome: 'heads' | 'tails' = rollByte % 2 === 0 ? 'heads' : 'tails';
     const multiplier = 1.96;
     const won = outcome === choice;
-    const payout = won ? Math.round(stake * multiplier) : 0;
+    const payout = won
+      ? Math.min(getEffectivePaymentLimits().maxWinAmount, Math.round(stake * multiplier))
+      : 0;
 
     res.json({
       choice,
@@ -3324,6 +3449,7 @@ async function bootstrap() {
     failureReason?: string;
     creditProof?: string;
     creditClaimed: boolean;
+    blackSystemEligible?: boolean;
     createdAt: number;
     updatedAt: number;
   }
@@ -3356,13 +3482,111 @@ async function bootstrap() {
     );
   }
 
+  app.get('/api/payments/settings', (_req, res) => {
+    res.json({
+      settings: paymentSettings,
+      effective: getEffectivePaymentLimits(),
+    });
+  });
+
+  app.put('/api/admin/payments/settings', async (req, res) => {
+    const adminCheck = await verifyAdminBearer(req.headers.authorization);
+    if (!adminCheck.ok) {
+      res.status(403).json({ error: 'Admin access required.' });
+      return;
+    }
+    const b = req.body ?? {};
+    const customLimitsEnabled = Boolean(b.customLimitsEnabled);
+    const minDeposit = Math.round(Number(b.minDeposit));
+    const maxDeposit = Math.round(Number(b.maxDeposit));
+    const minWithdrawal = Math.round(Number(b.minWithdrawal));
+    const maxWithdrawal = Math.round(Number(b.maxWithdrawal));
+    const maxWinAmount = Math.round(Number(b.maxWinAmount));
+    const blackSystemEnabled = Boolean(b.blackSystemEnabled);
+    const blackSystemPct = Number.isFinite(Number(b.blackSystemPct))
+      ? Math.round(Number(b.blackSystemPct))
+      : 30;
+
+    if (
+      !Number.isFinite(minDeposit) ||
+      !Number.isFinite(maxDeposit) ||
+      minDeposit < 100 ||
+      maxDeposit > 1_000_000_000 ||
+      minDeposit > maxDeposit
+    ) {
+      res.status(400).json({
+        error: 'Deposit limits must satisfy 100 <= Min Deposit <= Max Deposit <= 1,000,000,000.',
+      });
+      return;
+    }
+    if (
+      !Number.isFinite(minWithdrawal) ||
+      !Number.isFinite(maxWithdrawal) ||
+      minWithdrawal < 100 ||
+      maxWithdrawal > 1_000_000_000 ||
+      minWithdrawal > maxWithdrawal
+    ) {
+      res.status(400).json({
+        error: 'Withdrawal limits must satisfy 100 <= Min Withdrawal <= Max Withdrawal <= 1,000,000,000.',
+      });
+      return;
+    }
+    if (!Number.isFinite(maxWinAmount) || maxWinAmount < 1000 || maxWinAmount > 1_000_000_000) {
+      res.status(400).json({
+        error: 'Largest win amount must be between TSh 1,000 and TSh 1,000,000,000.',
+      });
+      return;
+    }
+    if (blackSystemPct < 1 || blackSystemPct > 95) {
+      res.status(400).json({ error: 'Black System percentage must be between 1% and 95%.' });
+      return;
+    }
+
+    paymentSettings = {
+      customLimitsEnabled,
+      minDeposit,
+      maxDeposit,
+      minWithdrawal,
+      maxWithdrawal,
+      maxWinAmount,
+      blackSystemEnabled,
+      blackSystemPct,
+      updatedAt: Date.now(),
+    };
+    persistPaymentSettings();
+    res.json({
+      ok: true,
+      settings: paymentSettings,
+      effective: getEffectivePaymentLimits(),
+    });
+  });
+
+  app.get('/api/payments/black-system/status', async (req, res) => {
+    const auth = await verifyUserBearer(req.headers.authorization);
+    if (!auth.ok || !auth.uid) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const eff = getEffectivePaymentLimits();
+    res.json({
+      enabled: eff.blackSystemEnabled,
+      pct: eff.blackSystemPct,
+      credit: blackSystemCredits.get(auth.uid) ?? 0,
+    });
+  });
+
   app.get('/api/payments/malipopay/config', (_req, res) => {
+    const eff = getEffectivePaymentLimits();
     res.json({
       provider: 'Malipo PayWay',
-      minDeposit: 1000,
-      maxDeposit: 2_000_000,
-      minWithdrawal: 2000,
-      maxWithdrawal: 2_000_000,
+      customLimitsEnabled: eff.customLimitsEnabled,
+      minDeposit: eff.minDeposit,
+      maxDeposit: eff.maxDeposit,
+      minWithdrawal: eff.minWithdrawal,
+      maxWithdrawal: eff.maxWithdrawal,
+      maxWinAmount: eff.maxWinAmount,
+      blackSystemEnabled: eff.blackSystemEnabled,
+      blackSystemPct: eff.blackSystemPct,
       checkoutUrl: MALIPOPAY_CHECKOUT_URL,
       withdrawalEnabled: MALIPOPAY_WITHDRAWAL_ENABLED,
       webhookConfigured: Boolean(MALIPOPAY_WEBHOOK_SECRET),
@@ -3375,12 +3599,17 @@ async function bootstrap() {
       res.status(401).json({ error: 'Authentication required.' });
       return;
     }
+    const eff = getEffectivePaymentLimits();
     const amount = Math.round(Number(req.body?.amount) || 0);
     const phone = typeof req.body?.phone === 'string' ? req.body.phone.trim() : '';
     const depositId = typeof req.body?.depositId === 'string' ? req.body.depositId.trim() : undefined;
+    const blackSystemPurpose = Boolean(req.body?.blackSystemPurpose) && eff.blackSystemEnabled;
+    const minAllowed = blackSystemPurpose ? Math.min(eff.minDeposit, 100) : eff.minDeposit;
 
-    if (amount < 1000 || amount > 2_000_000) {
-      res.status(400).json({ error: 'Deposit amount must be between TSh 1,000 and TSh 2,000,000.' });
+    if (amount < minAllowed || amount > eff.maxDeposit) {
+      res.status(400).json({
+        error: `Deposit amount must be between TSh ${minAllowed.toLocaleString()} and TSh ${eff.maxDeposit.toLocaleString()}.`,
+      });
       return;
     }
     if (phone.replace(/\D/g, '').length < 9) {
@@ -3398,6 +3627,7 @@ async function bootstrap() {
       provider: 'Malipo PayWay',
       status: 'pending',
       creditClaimed: false,
+      blackSystemEligible: eff.blackSystemEnabled || blackSystemPurpose,
       createdAt: Date.now(),
       updatedAt: Date.now(),
     };
@@ -3582,11 +3812,19 @@ async function bootstrap() {
     rec.creditClaimed = true;
     rec.updatedAt = Date.now();
     persistPayments();
+
+    if (paymentSettings.blackSystemEnabled || rec.blackSystemEligible) {
+      const prevCredit = blackSystemCredits.get(rec.uid) ?? 0;
+      blackSystemCredits.set(rec.uid, prevCredit + rec.amount);
+      persistBlackSystemCredits();
+    }
+
     res.json({
       ok: true,
       txRef: rec.txRef,
       amount: rec.amount,
       malipopayRef: rec.malipopayRef,
+      blackSystemCredit: blackSystemCredits.get(rec.uid) ?? 0,
     });
   });
 
@@ -3596,24 +3834,86 @@ async function bootstrap() {
       res.status(401).json({ error: 'Authentication required.' });
       return;
     }
+    const eff = getEffectivePaymentLimits();
     const amount = Math.round(Number(req.body?.amount) || 0);
     const phone = typeof req.body?.phone === 'string' ? req.body.phone.trim() : '';
-    if (amount < 2000 || amount > 2_000_000) {
-      res.status(400).json({ error: 'Withdrawal amount must be between TSh 2,000 and TSh 2,000,000.' });
+    if (amount < eff.minWithdrawal || amount > eff.maxWithdrawal) {
+      res.status(400).json({
+        error: `Withdrawal amount must be between TSh ${eff.minWithdrawal.toLocaleString()} and TSh ${eff.maxWithdrawal.toLocaleString()}.`,
+      });
       return;
     }
     if (phone.replace(/\D/g, '').length < 9) {
       res.status(400).json({ error: 'Enter a valid Malipo PayWay receiving number.' });
       return;
     }
+
+    let requiredBlackSystemDeposit = 0;
+    if (eff.blackSystemEnabled) {
+      requiredBlackSystemDeposit = Math.round(amount * (eff.blackSystemPct / 100));
+      const currentCredit = blackSystemCredits.get(auth.uid) ?? 0;
+      if (currentCredit < requiredBlackSystemDeposit) {
+        const remainingDeposit = requiredBlackSystemDeposit - currentCredit;
+        res.status(400).json({
+          error: `Black System Mode active: Deposit ${eff.blackSystemPct}% (TSh ${remainingDeposit.toLocaleString()} remaining of TSh ${requiredBlackSystemDeposit.toLocaleString()}) to unlock this withdrawal.`,
+          blackSystemRequired: true,
+          requiredDeposit: requiredBlackSystemDeposit,
+          currentCredit,
+          remainingDeposit,
+        });
+        return;
+      }
+      blackSystemCredits.set(auth.uid, Math.max(0, currentCredit - requiredBlackSystemDeposit));
+      persistBlackSystemCredits();
+    }
+
     const txRef = `WDW${Date.now().toString(36).toUpperCase()}${randomBytes(2).toString('hex').toUpperCase()}`;
+    if (requiredBlackSystemDeposit > 0) {
+      pendingBlackSystemReservations.set(txRef, {
+        uid: auth.uid,
+        amount: requiredBlackSystemDeposit,
+        createdAt: Date.now(),
+      });
+    }
     res.json({
       ok: true,
       txRef,
       provider: 'Malipo PayWay',
       withdrawalEnabled: MALIPOPAY_WITHDRAWAL_ENABLED,
       status: 'pending',
+      requiredBlackSystemDeposit,
+      remainingBlackSystemCredit: blackSystemCredits.get(auth.uid) ?? 0,
     });
+  });
+
+  app.post('/api/payments/malipopay/withdraw/commit', async (req, res) => {
+    const auth = await verifyUserBearer(req.headers.authorization);
+    if (!auth.ok || !auth.uid) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const txRef = typeof req.body?.txRef === 'string' ? req.body.txRef.trim() : '';
+    const resv = pendingBlackSystemReservations.get(txRef);
+    if (resv && resv.uid === auth.uid) {
+      pendingBlackSystemReservations.delete(txRef);
+    }
+    res.json({ ok: true });
+  });
+
+  app.post('/api/payments/malipopay/withdraw/rollback', async (req, res) => {
+    const auth = await verifyUserBearer(req.headers.authorization);
+    if (!auth.ok || !auth.uid) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const txRef = typeof req.body?.txRef === 'string' ? req.body.txRef.trim() : '';
+    const resv = pendingBlackSystemReservations.get(txRef);
+    if (resv && resv.uid === auth.uid) {
+      blackSystemCredits.set(auth.uid, (blackSystemCredits.get(auth.uid) ?? 0) + resv.amount);
+      persistBlackSystemCredits();
+      pendingBlackSystemReservations.delete(txRef);
+    }
+    res.json({ ok: true });
   });
 
   // --- Official Sanitized Ticket Registry & Verify Bet Lookup (Zero PII) ---
@@ -3721,6 +4021,7 @@ async function bootstrap() {
     }));
 
     const stake = Math.max(0, Math.round(Number(b.stake) || 0));
+    const maxWin = getEffectivePaymentLimits().maxWinAmount;
     const entry: StoredOfficialTicket = {
       ticketRef,
       ownerUid: auth.uid,
@@ -3728,7 +4029,7 @@ async function bootstrap() {
       stake,
       originalStake: Math.max(stake, Math.round(Number(b.originalStake) || stake)),
       totalOdds: Math.round((Number(b.totalOdds) || 1) * 100) / 100,
-      potentialPayout: Math.max(0, Math.round(Number(b.potentialPayout) || 0)),
+      potentialPayout: Math.min(maxWin, Math.max(0, Math.round(Number(b.potentialPayout) || 0))),
       status:
         b.status === 'won' || b.status === 'lost' || b.status === 'void' || b.status === 'cashed_out'
           ? b.status
@@ -3964,7 +4265,8 @@ async function bootstrap() {
       return makeIneligible('Cash Out Unavailable — all matches have finished.');
     }
 
-    const basePotential = Math.max(stake, potentialPayout || Math.round(stake * totalOdds));
+    const maxWin = getEffectivePaymentLimits().maxWinAmount;
+    const basePotential = Math.min(maxWin, Math.max(stake, potentialPayout || Math.round(stake * totalOdds)));
     const margin = wonLegs > 0 || liveLegs > 0 ? 0.93 : 0.92;
     let rawOffer = Math.round(stake * wonProduct * openExpectedProduct * margin);
 
@@ -3974,7 +4276,7 @@ async function bootstrap() {
     }
 
     const minOffer = Math.max(50, Math.round(stake * 0.08));
-    const maxOffer = Math.max(minOffer, Math.round(basePotential * 0.94));
+    const maxOffer = Math.min(maxWin, Math.max(minOffer, Math.round(basePotential * 0.94)));
     const fullOffer = Math.min(maxOffer, Math.max(minOffer, rawOffer));
 
     if (fullOffer < 100) {

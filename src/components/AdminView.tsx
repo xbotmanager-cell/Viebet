@@ -11,6 +11,7 @@ import {
   RefreshCw,
   Search,
   ShieldCheck,
+  SlidersHorizontal,
   Trophy,
   Users,
   XCircle,
@@ -18,6 +19,11 @@ import {
 import { useAuth } from '../context/AuthContext';
 import { SPORTS_META } from '../lib/catalog';
 import {
+  DEFAULT_MAX_WIN,
+  MAX_DEPOSIT,
+  MAX_WITHDRAWAL,
+  MIN_DEPOSIT,
+  MIN_WITHDRAWAL,
   OperationType,
   db,
   handleFirestoreError,
@@ -137,10 +143,13 @@ export function AdminView({ upcomingMatches }: { upcomingMatches: PublicMatch[] 
     firebaseUser,
     isAdmin,
     jackpots,
+    paymentSettings,
+    effectiveLimits,
     sendGiftToUser,
     sendGiftToAllUsers,
     approveWithdrawal,
     rejectWithdrawal,
+    updatePaymentSettings,
     createJackpotPool,
     settleJackpotPool,
   } = useAuth();
@@ -161,6 +170,27 @@ export function AdminView({ upcomingMatches }: { upcomingMatches: PublicMatch[] 
   const [allWithdrawals, setAllWithdrawals] = useState<WithdrawalRecord[]>([]);
   const [wdNote, setWdNote] = useState('Paid via Malipo PayWay');
   const [wdMsg, setWdMsg] = useState<{ ok: boolean; text: string } | null>(null);
+
+  // PAYS Settings state
+  const [customLimitsOn, setCustomLimitsOn] = useState(paymentSettings.customLimitsEnabled);
+  const [minDepInput, setMinDepInput] = useState(String(paymentSettings.minDeposit));
+  const [maxDepInput, setMaxDepInput] = useState(String(paymentSettings.maxDeposit));
+  const [minWdInput, setMinWdInput] = useState(String(paymentSettings.minWithdrawal));
+  const [maxWdInput, setMaxWdInput] = useState(String(paymentSettings.maxWithdrawal));
+  const [maxWinInput, setMaxWinInput] = useState(String(paymentSettings.maxWinAmount));
+  const [blackSysOn, setBlackSysOn] = useState(paymentSettings.blackSystemEnabled);
+  const [settingsBusy, setSettingsBusy] = useState(false);
+  const [settingsMsg, setSettingsMsg] = useState<{ ok: boolean; text: string } | null>(null);
+
+  useEffect(() => {
+    setCustomLimitsOn(paymentSettings.customLimitsEnabled);
+    setMinDepInput(String(paymentSettings.minDeposit));
+    setMaxDepInput(String(paymentSettings.maxDeposit));
+    setMinWdInput(String(paymentSettings.minWithdrawal));
+    setMaxWdInput(String(paymentSettings.maxWithdrawal));
+    setMaxWinInput(String(paymentSettings.maxWinAmount));
+    setBlackSysOn(paymentSettings.blackSystemEnabled);
+  }, [paymentSettings]);
 
   // USERS & GIFTS state
   const [usersList, setUsersList] = useState<AdminUserRow[]>([]);
@@ -402,6 +432,43 @@ export function AdminView({ upcomingMatches }: { upcomingMatches: PublicMatch[] 
     } finally {
       setBusy(false);
     }
+  };
+
+  const handleSavePaymentSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSettingsMsg(null);
+    setSettingsBusy(true);
+    try {
+      await updatePaymentSettings({
+        customLimitsEnabled: customLimitsOn,
+        minDeposit: Math.round(Number(minDepInput) || MIN_DEPOSIT),
+        maxDeposit: Math.round(Number(maxDepInput) || MAX_DEPOSIT),
+        minWithdrawal: Math.round(Number(minWdInput) || MIN_WITHDRAWAL),
+        maxWithdrawal: Math.round(Number(maxWdInput) || MAX_WITHDRAWAL),
+        maxWinAmount: Math.round(Number(maxWinInput) || DEFAULT_MAX_WIN),
+        blackSystemEnabled: blackSysOn,
+        blackSystemPct: 30,
+      });
+      setSettingsMsg({
+        ok: true,
+        text: 'Payment limits, largest win cap, and Black System settings saved & synced live.',
+      });
+    } catch (err) {
+      setSettingsMsg({
+        ok: false,
+        text: err instanceof Error ? err.message : 'Failed to update settings.',
+      });
+    } finally {
+      setSettingsBusy(false);
+    }
+  };
+
+  const handleResetDefaultLimits = () => {
+    setMinDepInput(String(MIN_DEPOSIT));
+    setMaxDepInput(String(MAX_DEPOSIT));
+    setMinWdInput(String(MIN_WITHDRAWAL));
+    setMaxWdInput(String(MAX_WITHDRAWAL));
+    setMaxWinInput(String(DEFAULT_MAX_WIN));
   };
 
   const handleCreateJackpot = async (e: React.FormEvent) => {
@@ -958,10 +1025,184 @@ export function AdminView({ upcomingMatches }: { upcomingMatches: PublicMatch[] 
       )}
 
       {/* =====================================================================
-       * TAB 3: PAYS (Malipo PayWay Withdrawals & Payouts)
+       * TAB 3: PAYS (Limits & Black System Settings + Malipo PayWay Queue)
        * ===================================================================== */}
       {tab === 'pays' && (
-        <div className="rounded-xl border border-zinc-200 bg-white p-4 space-y-4 dark:border-white/10 dark:bg-[#1E2326]">
+        <div className="space-y-4">
+          <form
+            onSubmit={handleSavePaymentSettings}
+            className="rounded-xl border border-zinc-200 bg-white p-4 space-y-4 dark:border-white/10 dark:bg-[#1E2326]"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-sm font-black text-zinc-900 dark:text-white flex items-center gap-2">
+                  <SlidersHorizontal className="h-4 w-4 text-[#497B00] dark:text-[#9CE800]" />
+                  <span>Pay Settings, Win Caps &amp; Black System Mode</span>
+                </h2>
+                <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                  Turn on custom limits or Black System Mode (30% deposit required to unlock withdrawal).
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={handleResetDefaultLimits}
+                className="rounded-lg border border-zinc-300 px-3 py-1.5 text-[11px] font-bold hover:border-[#9CE800] dark:border-white/15 cursor-pointer"
+              >
+                Use Platform Defaults
+              </button>
+            </div>
+
+            {/* Toggle 1: Custom Limits ON/OFF */}
+            <div className="flex items-center justify-between gap-3 rounded-xl border border-zinc-200 bg-[#F4F5F0] p-3 dark:border-white/10 dark:bg-[#14171A]">
+              <div>
+                <div className="text-xs font-black text-zinc-900 dark:text-white">
+                  Custom Deposit, Withdrawal &amp; Win Limits
+                </div>
+                <div className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                  {customLimitsOn
+                    ? 'ON — Using your custom limits below across Sportsbook, Casino & Malipo PayWay.'
+                    : `OFF — Using defaults (Dep TSh ${MIN_DEPOSIT.toLocaleString()}–${MAX_DEPOSIT.toLocaleString()}, Wd TSh ${MIN_WITHDRAWAL.toLocaleString()}–${MAX_WITHDRAWAL.toLocaleString()}, Max Win TSh ${DEFAULT_MAX_WIN.toLocaleString()}).`}
+                </div>
+              </div>
+              <label className="relative inline-flex items-center cursor-pointer shrink-0">
+                <input
+                  type="checkbox"
+                  checked={customLimitsOn}
+                  onChange={(e) => setCustomLimitsOn(e.target.checked)}
+                  className="sr-only peer"
+                />
+                <div className="w-11 h-6 bg-zinc-400 dark:bg-zinc-700 rounded-full peer peer-checked:after:translate-x-full after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-[#9CE800]" />
+              </label>
+            </div>
+
+            {/* Configurable Limit Inputs */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+              <div className="space-y-1">
+                <label className="block text-[11px] font-bold text-zinc-600 dark:text-zinc-300">
+                  Min Deposit (TSH)
+                </label>
+                <input
+                  type="number"
+                  min={100}
+                  max={1000000000}
+                  value={minDepInput}
+                  onChange={(e) => setMinDepInput(e.target.value)}
+                  disabled={!customLimitsOn}
+                  className="w-full rounded-lg border border-zinc-300 bg-[#F4F5F0] px-3 py-2 font-mono text-xs font-bold disabled:opacity-55 dark:border-white/15 dark:bg-[#14171A] dark:text-white"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <label className="block text-[11px] font-bold text-zinc-600 dark:text-zinc-300">
+                  Max Deposit (TSH)
+                </label>
+                <input
+                  type="number"
+                  min={100}
+                  max={1000000000}
+                  value={maxDepInput}
+                  onChange={(e) => setMaxDepInput(e.target.value)}
+                  disabled={!customLimitsOn}
+                  className="w-full rounded-lg border border-zinc-300 bg-[#F4F5F0] px-3 py-2 font-mono text-xs font-bold disabled:opacity-55 dark:border-white/15 dark:bg-[#14171A] dark:text-white"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <label className="block text-[11px] font-bold text-zinc-600 dark:text-zinc-300">
+                  Min Withdrawal (TSH)
+                </label>
+                <input
+                  type="number"
+                  min={100}
+                  max={1000000000}
+                  value={minWdInput}
+                  onChange={(e) => setMinWdInput(e.target.value)}
+                  disabled={!customLimitsOn}
+                  className="w-full rounded-lg border border-zinc-300 bg-[#F4F5F0] px-3 py-2 font-mono text-xs font-bold disabled:opacity-55 dark:border-white/15 dark:bg-[#14171A] dark:text-white"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <label className="block text-[11px] font-bold text-zinc-600 dark:text-zinc-300">
+                  Max Withdrawal (TSH)
+                </label>
+                <input
+                  type="number"
+                  min={100}
+                  max={1000000000}
+                  value={maxWdInput}
+                  onChange={(e) => setMaxWdInput(e.target.value)}
+                  disabled={!customLimitsOn}
+                  className="w-full rounded-lg border border-zinc-300 bg-[#F4F5F0] px-3 py-2 font-mono text-xs font-bold disabled:opacity-55 dark:border-white/15 dark:bg-[#14171A] dark:text-white"
+                />
+              </div>
+
+              <div className="space-y-1 sm:col-span-2">
+                <label className="block text-[11px] font-bold text-zinc-600 dark:text-zinc-300">
+                  Largest Win Amount Cap (TSH)
+                </label>
+                <input
+                  type="number"
+                  min={1000}
+                  max={1000000000}
+                  value={maxWinInput}
+                  onChange={(e) => setMaxWinInput(e.target.value)}
+                  disabled={!customLimitsOn}
+                  className="w-full rounded-lg border border-zinc-300 bg-[#F4F5F0] px-3 py-2 font-mono text-xs font-bold disabled:opacity-55 dark:border-white/15 dark:bg-[#14171A] dark:text-white"
+                />
+              </div>
+            </div>
+
+            {/* Toggle 2: Black System Mode (30% Deposit Unlock) */}
+            <div className="flex items-center justify-between gap-3 rounded-xl border border-zinc-800 bg-[#14171A] p-3.5 text-white">
+              <div className="space-y-0.5">
+                <div className="flex items-center gap-2 text-xs font-black">
+                  <span className="inline-block h-2.5 w-2.5 rounded-full bg-[#9CE800]" />
+                  <span>Black System Mode (30% Deposit Unlock Rule)</span>
+                </div>
+                <div className="text-[11px] text-zinc-400">
+                  When ON, to withdraw any amount W, the system calculates 30% of W (0.30 × W). User must deposit 30% first before withdrawing the rest.
+                </div>
+              </div>
+              <label className="relative inline-flex items-center cursor-pointer shrink-0">
+                <input
+                  type="checkbox"
+                  checked={blackSysOn}
+                  onChange={(e) => setBlackSysOn(e.target.checked)}
+                  className="sr-only peer"
+                />
+                <div className="w-11 h-6 bg-zinc-700 rounded-full peer peer-checked:after:translate-x-full after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-[#9CE800]" />
+              </label>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="text-[11px] font-mono text-zinc-500 dark:text-zinc-400">
+                Active Max Win: TSH {effectiveLimits.maxWinAmount.toLocaleString()} · Black System:{' '}
+                {effectiveLimits.blackSystemEnabled ? `ON (${effectiveLimits.blackSystemPct}%)` : 'OFF'}
+              </div>
+              <button
+                type="submit"
+                disabled={settingsBusy}
+                className="rounded-xl bg-[#9CE800] px-5 py-2.5 text-xs font-black text-[#1B2023] hover:brightness-105 disabled:opacity-50 cursor-pointer"
+              >
+                {settingsBusy ? 'Saving Settings...' : 'Save Pay Settings'}
+              </button>
+            </div>
+
+            {settingsMsg && (
+              <div
+                className={`rounded-lg border px-3.5 py-2.5 text-xs font-bold ${
+                  settingsMsg.ok
+                    ? 'border-[#9CE800] bg-[#9CE800]/15 text-[#497B00] dark:text-[#9CE800]'
+                    : 'border-rose-300 bg-rose-50 text-rose-700 dark:border-rose-800 dark:bg-rose-950/50 dark:text-rose-300'
+                }`}
+              >
+                {settingsMsg.text}
+              </div>
+            )}
+          </form>
+
+          <div className="rounded-xl border border-zinc-200 bg-white p-4 space-y-4 dark:border-white/10 dark:bg-[#1E2326]">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div>
               <h2 className="text-sm font-black text-zinc-900 dark:text-white flex items-center gap-2">
@@ -1061,6 +1302,7 @@ export function AdminView({ upcomingMatches }: { upcomingMatches: PublicMatch[] 
               ))}
             </div>
           )}
+          </div>
         </div>
       )}
 

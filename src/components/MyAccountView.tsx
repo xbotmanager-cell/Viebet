@@ -21,6 +21,7 @@ import {
   Moon,
   Receipt,
   ShieldCheck,
+  Smartphone,
   Sun,
   User,
   Volume2,
@@ -31,6 +32,7 @@ import { useAuth } from '../context/AuthContext';
 import { useLanguage } from '../context/LanguageContext';
 import { useTheme } from '../context/ThemeContext';
 import type { AppTab, ThemePreference } from '../types/viebet';
+import { DownloadAppModal } from './DownloadAppModal';
 import type { MyBetsFilter } from './MyBetsView';
 
 interface MyAccountViewProps {
@@ -90,6 +92,7 @@ export function MyAccountView({ onOpenWallet, onNavigate, onOpenMyBets }: MyAcco
   const [copiedId, setCopiedId] = useState(false);
   const [openFaqIdx, setOpenFaqIdx] = useState<number | null>(0);
   const [signingOut, setSigningOut] = useState(false);
+  const [downloadModalOpen, setDownloadModalOpen] = useState(false);
 
   useEffect(() => {
     if (account?.displayName) setEditName(account.displayName);
@@ -98,7 +101,7 @@ export function MyAccountView({ onOpenWallet, onNavigate, onOpenMyBets }: MyAcco
 
   if (!firebaseUser || !account || !privateInfo) {
     return (
-      <div className="mx-auto max-w-md px-3 py-6">
+      <div className="mx-auto max-w-md px-3 py-6 space-y-3">
         <div className="rounded-2xl border border-zinc-200 bg-white p-6 text-center shadow-sm dark:border-zinc-800 dark:bg-[#1E2326]">
           <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-full bg-[#9CE800]/15 text-[#497B00] dark:text-[#9CE800]">
             <User className="h-7 w-7" />
@@ -120,6 +123,20 @@ export function MyAccountView({ onOpenWallet, onNavigate, onOpenMyBets }: MyAcco
             {t('Login / Join VieBet', 'Ingia / Jiunge na VieBet')}
           </button>
         </div>
+
+        <button
+          type="button"
+          onClick={() => setDownloadModalOpen(true)}
+          className="flex w-full items-center justify-between rounded-xl border border-zinc-200 bg-white px-4 py-3.5 text-left text-xs font-bold text-zinc-900 shadow-sm hover:bg-zinc-50 dark:border-white/10 dark:bg-[#1E2326] dark:text-white dark:hover:bg-[#252B2F] transition-colors cursor-pointer"
+        >
+          <span className="flex items-center gap-3">
+            <Smartphone className="h-4 w-4 text-zinc-500 dark:text-zinc-400" />
+            <span>Download App</span>
+          </span>
+          <ChevronRight className="h-4 w-4 text-zinc-400" />
+        </button>
+
+        <DownloadAppModal open={downloadModalOpen} onClose={() => setDownloadModalOpen(false)} />
       </div>
     );
   }
@@ -739,6 +756,18 @@ export function MyAccountView({ onOpenWallet, onNavigate, onOpenMyBets }: MyAcco
 
       <button
         type="button"
+        onClick={() => setDownloadModalOpen(true)}
+        className="flex w-full items-center justify-between rounded-xl border border-zinc-200 bg-white px-4 py-3.5 text-left text-xs font-bold text-zinc-900 shadow-sm hover:bg-zinc-50 dark:border-white/10 dark:bg-[#1E2326] dark:text-white dark:hover:bg-[#252B2F] transition-colors cursor-pointer"
+      >
+        <span className="flex items-center gap-3">
+          <Smartphone className="h-4 w-4 text-zinc-500 dark:text-zinc-400" />
+          <span>Download App</span>
+        </span>
+        <ChevronRight className="h-4 w-4 text-zinc-400" />
+      </button>
+
+      <button
+        type="button"
         onClick={() => onNavigate('transactions')}
         className="flex w-full items-center justify-between rounded-xl border border-zinc-200 bg-white px-4 py-3.5 text-left text-xs font-bold text-zinc-900 shadow-sm hover:bg-zinc-50 dark:border-white/10 dark:bg-[#1E2326] dark:text-white dark:hover:bg-[#252B2F] transition-colors cursor-pointer"
       >
@@ -758,6 +787,8 @@ export function MyAccountView({ onOpenWallet, onNavigate, onOpenMyBets }: MyAcco
       >
         {signingOut ? t('Logging out...', 'Inaondoka...') : t('Log Out', 'Ondoka')}
       </button>
+
+      <DownloadAppModal open={downloadModalOpen} onClose={() => setDownloadModalOpen(false)} />
     </div>
   );
 }

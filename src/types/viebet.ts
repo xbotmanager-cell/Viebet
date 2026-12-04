@@ -37,7 +37,22 @@ export interface UserPrivateInfo {
   totalDeposited: number;
   totalWon: number;
   referralEarnings: number;
+  blackSystemCredit?: number;
   createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface PlatformPaymentSettings {
+  id: string;
+  customLimitsEnabled: boolean;
+  minDeposit: number;
+  maxDeposit: number;
+  minWithdrawal: number;
+  maxWithdrawal: number;
+  maxWinAmount: number;
+  blackSystemEnabled: boolean;
+  blackSystemPct: number;
+  updatedBy?: string;
   updatedAt?: unknown;
 }
 

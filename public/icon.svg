@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="vbBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#252A2D" />
+      <stop offset="100%" stop-color="#14181B" />
+    </linearGradient>
+    <linearGradient id="vbLime" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#ADFA0D" />
+      <stop offset="100%" stop-color="#84CC16" />
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#vbBg)" />
+  <rect x="16" y="16" width="480" height="480" rx="100" fill="none" stroke="#9CE800" stroke-opacity="0.28" stroke-width="6" />
+  <!-- Geometric VB Monogram -->
+  <!-- V left/right strokes in crisp white -->
+  <path d="M98 158 L148 158 L188 292 L228 158 L278 158 L212 354 L164 354 Z" fill="#FFFFFF" />
+  <!-- B upright + dual bold loops in VieBet electric lime -->
+  <path d="M292 158 L374 158 C412 158 434 179 434 210 C434 232 421 247 402 254 C425 262 438 280 438 304 C438 336 413 354 374 354 L292 354 Z M336 196 L336 237 L370 237 C384 237 392 229 392 216 C392 204 384 196 370 196 Z M336 273 L336 316 L374 316 C389 316 396 308 396 294 C396 281 389 273 374 273 Z" fill="url(#vbLime)" />
+  <!-- Signature green accent bar beneath monogram -->
+  <rect x="98" y="382" width="340" height="16" rx="8" fill="#9CE800" />
+</svg>
