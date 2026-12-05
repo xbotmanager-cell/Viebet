@@ -218,9 +218,10 @@ export function BetslipPanel({
               finished: boolean;
               state?: 'won' | 'lost' | 'void';
               score?: string;
-              matchStatus?: 'upcoming' | 'live' | 'finished';
+              matchStatus?: 'upcoming' | 'live' | 'finished' | 'suspended';
               liveScore?: string;
               clockLabel?: string;
+              currentOdds?: number;
             }
           >;
         };
@@ -230,8 +231,8 @@ export function BetslipPanel({
           const k = `${s.matchId}::${s.marketKey}::${s.selectionKey}`;
           const out = outcomes[k];
           const liveMatch = matchById.get(s.matchId);
-          let latestOdds: number | undefined;
-          if (liveMatch?.quickMarkets) {
+          let latestOdds: number | undefined = out?.currentOdds;
+          if (!latestOdds && liveMatch?.quickMarkets) {
             const qList = [
               liveMatch.quickMarkets.main,
               liveMatch.quickMarkets.oneUp,
@@ -290,6 +291,12 @@ export function BetslipPanel({
     [effectiveType, numStake, activeSelections, effectiveLimits.maxWinAmount],
   );
 
+  const MAX_BET_LEGS = 60;
+  const exceedsMaxLegs = selections.length > MAX_BET_LEGS;
+  const exceedsMaxWin = Boolean(
+    effectiveLimits.maxWinAmount > 0 &&
+      metrics.uncappedPotentialPayout > effectiveLimits.maxWinAmount,
+  );
   const nextBonusPct = getWinBonusPercent(Math.max(3, selections.length + 1));
   const availBalance =
     (privateInfo?.cashBalance ?? 0) +
@@ -340,14 +347,15 @@ export function BetslipPanel({
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || t('Booking code not found.', 'Namba ya kuhifadhi haikupatikana.'));
       onReplaceSelections(data.booking.selections);
+      setAcceptOddsChanges(true);
       setBookingInput('');
       setGeneratedCode('');
       setLastPlacedBet(null);
       setMsg({
         ok: true,
         text: t(
-          `Loaded code ${data.booking.code} (${data.booking.selections.length} selections).`,
-          `Mkeka ${data.booking.code} umepakiwa (${data.booking.selections.length} mechi).`,
+          `Loaded code ${data.booking.code} (${data.booking.selections.length} selections) at current live odds.`,
+          `Mkeka ${data.booking.code} umepakiwa (${data.booking.selections.length} mechi) kwa odds za sasa.`,
         ),
       });
     } catch (err) {
@@ -430,8 +438,38 @@ export function BetslipPanel({
       });
       return;
     }
+    if (exceedsMaxLegs) {
+      setMsg({
+        ok: false,
+        text: t(
+          `Maximum ${MAX_BET_LEGS} legs allowed per bet (${selections.length} selected). Please reduce teams/selections.`,
+          `Kiwango cha juu ni mechi ${MAX_BET_LEGS} kwa mkeka mmoja (umechagua ${selections.length}). Tafadhali punguza timu.`,
+        ),
+      });
+      return;
+    }
     if (numStake < 100) {
       setMsg({ ok: false, text: t('Minimum stake is TSH 100.', 'Dau la chini ni TSH 100.') });
+      return;
+    }
+    if (numStake > effectiveLimits.maxBetAmount) {
+      setMsg({
+        ok: false,
+        text: t(
+          `Maximum stake is TSH ${effectiveLimits.maxBetAmount.toLocaleString()}. Please reduce your stake amount.`,
+          `Dau la juu ni TSH ${effectiveLimits.maxBetAmount.toLocaleString()}. Tafadhali punguza kiasi cha dau.`,
+        ),
+      });
+      return;
+    }
+    if (exceedsMaxWin) {
+      setMsg({
+        ok: false,
+        text: t(
+          `Potential payout (TSH ${metrics.uncappedPotentialPayout.toLocaleString()}) exceeds Max Win limit of TSH ${effectiveLimits.maxWinAmount.toLocaleString()}. Please reduce teams or lower your stake.`,
+          `Malipo tarajiwa (TSH ${metrics.uncappedPotentialPayout.toLocaleString()}) yanazidi kikomo cha Ushindi (TSH ${effectiveLimits.maxWinAmount.toLocaleString()}). Tafadhali punguza timu au kiasi cha dau.`,
+        ),
+      });
       return;
     }
     if (availBalance < numStake) {
@@ -448,8 +486,8 @@ export function BetslipPanel({
       setMsg({
         ok: false,
         text: t(
-          'Remove finished or suspended matches before placing bet.',
-          'Ondoa mechi zilizokamilika au zilizosimamishwa kabla ya kuweka beti.',
+          'Remove finished or suspended matches/markets before placing bet.',
+          'Ondoa mechi au masoko yaliyokwisha au kusimamishwa kabla ya kuweka beti.',
         ),
       });
       return;
@@ -667,7 +705,26 @@ export function BetslipPanel({
 
               <button
                 type="button"
-                onClick={() => {
+                onClick={async () => {
+                  try {
+                    const res = await fetch('/api/betslip/refresh-odds', {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({ selections: lastPlacedBet.selections }),
+                    });
+                    if (res.ok) {
+                      const data = (await res.json()) as { selections?: BetSelectionItem[] };
+                      if (Array.isArray(data.selections) && data.selections.length > 0) {
+                        onReplaceSelections(data.selections);
+                        setAcceptOddsChanges(true);
+                        setLastPlacedBet(null);
+                        setMsg(null);
+                        return;
+                      }
+                    }
+                  } catch {
+                    // fallback
+                  }
                   onReplaceSelections(lastPlacedBet.selections);
                   setLastPlacedBet(null);
                   setMsg(null);
@@ -1000,7 +1057,10 @@ export function BetslipPanel({
                   </div>
                   <div className="flex items-center justify-between text-[11px] text-zinc-400">
                     <span>
-                      {t('Min stake is TSH 100', 'Dau la chini ni TSH 100')}
+                      {t(
+                        `Min: TSH 100 · Max: TSH ${effectiveLimits.maxBetAmount.toLocaleString()}`,
+                        `Chini: TSH 100 · Juu: TSH ${effectiveLimits.maxBetAmount.toLocaleString()}`,
+                      )}
                     </span>
                     {privateInfo && availBalance < numStake && (
                       <button
@@ -1079,14 +1139,28 @@ export function BetslipPanel({
 
                   <div className="flex items-center justify-between pt-1">
                     <span className="text-sm font-black text-white">{t('Payout:', 'Malipo:')}</span>
-                    <span className="font-mono text-base font-black text-white">
-                      TSH {metrics.potentialPayout.toLocaleString()}
+                    <span
+                      className={`font-mono text-base font-black ${
+                        exceedsMaxWin ? 'text-rose-400' : 'text-white'
+                      }`}
+                    >
+                      TSH {metrics.uncappedPotentialPayout.toLocaleString()}
                     </span>
                   </div>
-                  {metrics.cappedByMaxWin && (
-                    <div className="flex items-center justify-between text-[10px] font-bold text-[#9CE800]">
-                      <span>{t('Max Win Limit Applied:', 'Kikomo cha Ushindi Mkubwa:')}</span>
-                      <span className="font-mono">TSH {effectiveLimits.maxWinAmount.toLocaleString()}</span>
+                  {exceedsMaxWin && (
+                    <div className="rounded-xl border border-rose-500/40 bg-rose-950/60 px-3 py-2 text-[11px] font-bold text-rose-200 leading-snug">
+                      {t(
+                        `Exceeds Max Win limit (TSH ${effectiveLimits.maxWinAmount.toLocaleString()}). Reduce teams or lower your stake to place this bet.`,
+                        `Inazidi kikomo cha Ushindi (TSH ${effectiveLimits.maxWinAmount.toLocaleString()}). Punguza timu au dau ili kuweka beti.`,
+                      )}
+                    </div>
+                  )}
+                  {exceedsMaxLegs && (
+                    <div className="rounded-xl border border-rose-500/40 bg-rose-950/60 px-3 py-2 text-[11px] font-bold text-rose-200 leading-snug">
+                      {t(
+                        `Maximum ${MAX_BET_LEGS} legs allowed per bet (${selections.length} selected). Reduce teams by ${selections.length - MAX_BET_LEGS}.`,
+                        `Mwisho ni mechi ${MAX_BET_LEGS} kwa mkeka mmoja (umechagua ${selections.length}). Punguza mechi ${selections.length - MAX_BET_LEGS}.`,
+                      )}
                     </div>
                   )}
                 </div>

@@ -1,24 +1,33 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { collection, doc, getDoc, getDocs, onSnapshot } from 'firebase/firestore';
 import {
+  BadgeCheck,
   Banknote,
   BarChart2,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
+  ClipboardList,
   Gift,
   Lock,
+  Megaphone,
+  MinusCircle,
+  PlusCircle,
   RefreshCw,
   Search,
+  Shield,
   ShieldCheck,
   SlidersHorizontal,
   Trophy,
   Users,
+  Wallet,
   XCircle,
 } from 'lucide-react';
-import { useAuth } from '../context/AuthContext';
+import { useAuth, type ReauditResultSummary } from '../context/AuthContext';
 import { SPORTS_META } from '../lib/catalog';
 import {
+  ADMIN_EMAIL,
+  DEFAULT_MAX_BET,
   DEFAULT_MAX_WIN,
   MAX_DEPOSIT,
   MAX_WITHDRAWAL,
@@ -30,6 +39,7 @@ import {
 } from '../lib/firebase';
 import type { SimEvent } from '../lib/sim/types';
 import type {
+  BetRecord,
   GiftLogRecord,
   PublicMatch,
   UserAccount,
@@ -150,6 +160,12 @@ export function AdminView({ upcomingMatches }: { upcomingMatches: PublicMatch[] 
     approveWithdrawal,
     rejectWithdrawal,
     updatePaymentSettings,
+    reauditSettledBets,
+    fetchUserBetsForAdmin,
+    adjustUserBalance,
+    setUserVerified,
+    setUserAdminPower,
+    sendAdminAnnouncement,
     createJackpotPool,
     settleJackpotPool,
   } = useAuth();
@@ -178,9 +194,13 @@ export function AdminView({ upcomingMatches }: { upcomingMatches: PublicMatch[] 
   const [minWdInput, setMinWdInput] = useState(String(paymentSettings.minWithdrawal));
   const [maxWdInput, setMaxWdInput] = useState(String(paymentSettings.maxWithdrawal));
   const [maxWinInput, setMaxWinInput] = useState(String(paymentSettings.maxWinAmount));
+  const [maxBetInput, setMaxBetInput] = useState(String(paymentSettings.maxBetAmount));
   const [blackSysOn, setBlackSysOn] = useState(paymentSettings.blackSystemEnabled);
   const [settingsBusy, setSettingsBusy] = useState(false);
   const [settingsMsg, setSettingsMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [auditBusy, setAuditBusy] = useState(false);
+  const [auditResult, setAuditResult] = useState<ReauditResultSummary | null>(null);
+  const [auditError, setAuditError] = useState<string | null>(null);
 
   useEffect(() => {
     setCustomLimitsOn(paymentSettings.customLimitsEnabled);
@@ -189,18 +209,34 @@ export function AdminView({ upcomingMatches }: { upcomingMatches: PublicMatch[] 
     setMinWdInput(String(paymentSettings.minWithdrawal));
     setMaxWdInput(String(paymentSettings.maxWithdrawal));
     setMaxWinInput(String(paymentSettings.maxWinAmount));
+    setMaxBetInput(String(paymentSettings.maxBetAmount));
     setBlackSysOn(paymentSettings.blackSystemEnabled);
   }, [paymentSettings]);
 
-  // USERS & GIFTS state
+  // USERS & INSPECTOR & GIFTS/ANNOUNCEMENTS state
   const [usersList, setUsersList] = useState<AdminUserRow[]>([]);
   const [userSearch, setUserSearch] = useState('');
+  const [inspectedUserUid, setInspectedUserUid] = useState<string | null>(null);
+  const [inspectedBets, setInspectedBets] = useState<BetRecord[]>([]);
+  const [inspectedBetsFilter, setInspectedBetsFilter] = useState<'all' | 'pending' | 'won' | 'lost' | 'cashed_out'>('all');
+  const [loadingUserBets, setLoadingUserBets] = useState(false);
+  const [adjMode, setAdjMode] = useState<'credit' | 'deduct'>('credit');
+  const [adjAmount, setAdjAmount] = useState('5000');
+  const [adjReason, setAdjReason] = useState('');
+  const [directMsgTitle, setDirectMsgTitle] = useState('Account Notice');
+  const [directMsgBody, setDirectMsgBody] = useState('');
+  const [userActionBusy, setUserActionBusy] = useState(false);
+  const [userActionMsg, setUserActionMsg] = useState<{ ok: boolean; text: string } | null>(null);
+
   const [giftLogs, setGiftLogs] = useState<GiftLogRecord[]>([]);
   const [targetUid, setTargetUid] = useState('');
   const [giftAmount, setGiftAmount] = useState('10000');
   const [giftNote, setGiftNote] = useState('Welcome Gift Bonus');
   const [allGiftAmount, setAllGiftAmount] = useState('5000');
   const [allGiftNote, setAllGiftNote] = useState('Platform Bonus Drop');
+  const [annTargetUid, setAnnTargetUid] = useState<string>('all');
+  const [annTitle, setAnnTitle] = useState('');
+  const [annBody, setAnnBody] = useState('');
   const [giftMsg, setGiftMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -446,12 +482,13 @@ export function AdminView({ upcomingMatches }: { upcomingMatches: PublicMatch[] 
         minWithdrawal: Math.round(Number(minWdInput) || MIN_WITHDRAWAL),
         maxWithdrawal: Math.round(Number(maxWdInput) || MAX_WITHDRAWAL),
         maxWinAmount: Math.round(Number(maxWinInput) || DEFAULT_MAX_WIN),
+        maxBetAmount: Math.round(Number(maxBetInput) || DEFAULT_MAX_BET),
         blackSystemEnabled: blackSysOn,
         blackSystemPct: 30,
       });
       setSettingsMsg({
         ok: true,
-        text: 'Payment limits, largest win cap, and Black System settings saved & synced live.',
+        text: 'Payment limits, largest win cap, max bet, and 30% clearance settings saved & synced live.',
       });
     } catch (err) {
       setSettingsMsg({
@@ -469,6 +506,23 @@ export function AdminView({ upcomingMatches }: { upcomingMatches: PublicMatch[] 
     setMinWdInput(String(MIN_WITHDRAWAL));
     setMaxWdInput(String(MAX_WITHDRAWAL));
     setMaxWinInput(String(DEFAULT_MAX_WIN));
+    setMaxBetInput(String(DEFAULT_MAX_BET));
+  };
+
+  const handleGlobalReaudit = async () => {
+    setAuditError(null);
+    setAuditBusy(true);
+    try {
+      const summary = await reauditSettledBets('all');
+      setAuditResult(summary);
+      if (summary.corrected > 0) {
+        await loadUsers();
+      }
+    } catch (err) {
+      setAuditError(err instanceof Error ? err.message : 'Bet re-audit failed.');
+    } finally {
+      setAuditBusy(false);
+    }
   };
 
   const handleCreateJackpot = async (e: React.FormEvent) => {
@@ -483,17 +537,182 @@ export function AdminView({ upcomingMatches }: { upcomingMatches: PublicMatch[] 
 
   const handleSettleOpenJackpot = async (jp: (typeof jackpots)[number]) => {
     const results: Record<string, '1' | 'X' | '2'> = {};
+    try {
+      const res = await fetch('/api/jackpots/resolve-matches', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ matchIds: jp.matchIds, matchLabels: jp.matchLabels }),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as {
+          results?: Record<string, '1' | 'X' | '2'>;
+        };
+        if (data.results) {
+          for (const mId of jp.matchIds) {
+            const r = data.results[mId];
+            if (r === '1' || r === 'X' || r === '2') {
+              results[mId] = r;
+            }
+          }
+        }
+      }
+    } catch {
+      // fallback to adminMatches below
+    }
+
     jp.matchIds.forEach((mId) => {
+      if (results[mId]) return;
       const m = adminMatches.find((x) => x.matchId === mId);
       if (m) {
         results[mId] =
           m.committedWinner === 'home' ? '1' : m.committedWinner === 'away' ? '2' : 'X';
       } else {
-        results[mId] = '1';
+        results[mId] = 'X';
       }
     });
     await settleJackpotPool(jp, results);
   };
+
+  const handleOpenInspectUser = async (uid: string) => {
+    setInspectedUserUid(uid);
+    setInspectedBetsFilter('all');
+    setUserActionMsg(null);
+    setAdjReason('');
+    setDirectMsgBody('');
+    setLoadingUserBets(true);
+    try {
+      const rows = await fetchUserBetsForAdmin(uid);
+      setInspectedBets(rows);
+    } catch (err) {
+      setUserActionMsg({ ok: false, text: err instanceof Error ? err.message : 'Failed to load user bets.' });
+      setInspectedBets([]);
+    } finally {
+      setLoadingUserBets(false);
+    }
+  };
+
+  const handleAdjustBalance = async (e: React.FormEvent, row: AdminUserRow) => {
+    e.preventDefault();
+    setUserActionMsg(null);
+    const raw = Math.round(Number(adjAmount) || 0);
+    if (raw <= 0) {
+      setUserActionMsg({ ok: false, text: 'Enter a valid adjustment amount above 0.' });
+      return;
+    }
+    const delta = adjMode === 'credit' ? raw : -raw;
+    setUserActionBusy(true);
+    try {
+      const newBal = await adjustUserBalance({
+        targetUid: row.account.uid,
+        targetName: row.account.displayName,
+        delta,
+        reason: adjReason,
+      });
+      setUserActionMsg({
+        ok: true,
+        text: `${delta > 0 ? 'Credited' : 'Deducted'} TSh ${raw.toLocaleString()}. New balance: TSh ${newBal.toLocaleString()}.`,
+      });
+      setAdjReason('');
+      await loadUsers();
+    } catch (err) {
+      setUserActionMsg({ ok: false, text: err instanceof Error ? err.message : 'Balance adjustment failed.' });
+    } finally {
+      setUserActionBusy(false);
+    }
+  };
+
+  const handleToggleVerified = async (row: AdminUserRow) => {
+    setUserActionMsg(null);
+    setUserActionBusy(true);
+    const next = !(row.account.verified === true);
+    try {
+      await setUserVerified({ targetUid: row.account.uid, verified: next });
+      setUserActionMsg({
+        ok: true,
+        text: `${row.account.displayName} is now ${next ? 'Verified' : 'Unverified'}.`,
+      });
+      await loadUsers();
+    } catch (err) {
+      setUserActionMsg({ ok: false, text: err instanceof Error ? err.message : 'Failed to update verification.' });
+    } finally {
+      setUserActionBusy(false);
+    }
+  };
+
+  const handleToggleAdminPower = async (row: AdminUserRow) => {
+    setUserActionMsg(null);
+    setUserActionBusy(true);
+    const nextGrant = row.account.role !== 'admin';
+    try {
+      await setUserAdminPower({
+        targetUid: row.account.uid,
+        targetEmail: row.priv?.email,
+        targetName: row.account.displayName,
+        targetPhone: row.priv?.phone,
+        grant: nextGrant,
+      });
+      setUserActionMsg({
+        ok: true,
+        text: nextGrant
+          ? `Granted Admin Console power to ${row.account.displayName}.`
+          : `Revoked Admin Console power from ${row.account.displayName}.`,
+      });
+      await loadUsers();
+    } catch (err) {
+      setUserActionMsg({ ok: false, text: err instanceof Error ? err.message : 'Failed to update admin role.' });
+    } finally {
+      setUserActionBusy(false);
+    }
+  };
+
+  const handleSendDirectMessage = async (e: React.FormEvent, row: AdminUserRow) => {
+    e.preventDefault();
+    setUserActionMsg(null);
+    setUserActionBusy(true);
+    try {
+      await sendAdminAnnouncement({
+        targetUid: row.account.uid,
+        title: directMsgTitle,
+        message: directMsgBody,
+      });
+      setUserActionMsg({ ok: true, text: `Message sent to ${row.account.displayName}'s My Account Inbox.` });
+      setDirectMsgBody('');
+    } catch (err) {
+      setUserActionMsg({ ok: false, text: err instanceof Error ? err.message : 'Failed to send message.' });
+    } finally {
+      setUserActionBusy(false);
+    }
+  };
+
+  const handleSendAnnouncement = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setGiftMsg(null);
+    setBusy(true);
+    try {
+      const count = await sendAdminAnnouncement({
+        targetUid: annTargetUid,
+        title: annTitle,
+        message: annBody,
+      });
+      setGiftMsg({
+        ok: true,
+        text: `Announcement delivered to ${count} user${count === 1 ? '' : 's'}' My Account Messages.`,
+      });
+      setAnnTitle('');
+      setAnnBody('');
+    } catch (err) {
+      setGiftMsg({ ok: false, text: err instanceof Error ? err.message : 'Failed to send announcement.' });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const inspectedUserRow = inspectedUserUid
+    ? usersList.find((u) => u.account.uid === inspectedUserUid) ?? null
+    : null;
+  const filteredInspectedBets = inspectedBets.filter(
+    (b) => inspectedBetsFilter === 'all' || b.status === inspectedBetsFilter,
+  );
 
   const pendingWithdrawalsCount = allWithdrawals.filter((w) => w.status === 'pending').length;
 
@@ -551,9 +770,364 @@ export function AdminView({ upcomingMatches }: { upcomingMatches: PublicMatch[] 
       </div>
 
       {/* =====================================================================
-       * TAB 1: USERS
+       * TAB 1: USERS (Directory + Full Account Inspector, Bets, Balance Adjust, Verified, Admin Power)
        * ===================================================================== */}
-      {tab === 'users' && (
+      {tab === 'users' && inspectedUserRow && (
+        <div className="space-y-3.5">
+          <div className="flex items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setInspectedUserUid(null);
+                setUserActionMsg(null);
+              }}
+              className="inline-flex items-center gap-1.5 text-xs font-black text-zinc-800 hover:text-[#497B00] dark:text-white dark:hover:text-[#9CE800] cursor-pointer"
+            >
+              <ChevronLeft className="h-4 w-4" />
+              <span>Back to All Users</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void handleOpenInspectUser(inspectedUserRow.account.uid)}
+              className="inline-flex items-center gap-1 rounded-lg bg-[#9CE800] px-3 py-1.5 text-[11px] font-black text-[#1B2023] cursor-pointer"
+            >
+              <RefreshCw className={`h-3 w-3 ${loadingUserBets ? 'animate-spin' : ''}`} />
+              <span>Refresh Account</span>
+            </button>
+          </div>
+
+          {userActionMsg && (
+            <div
+              className={`rounded-xl border px-3.5 py-2.5 text-xs font-bold ${
+                userActionMsg.ok
+                  ? 'border-[#9CE800] bg-[#9CE800]/15 text-[#497B00] dark:text-[#9CE800]'
+                  : 'border-rose-300 bg-rose-50 text-rose-700 dark:border-rose-800 dark:bg-rose-950/50 dark:text-rose-300'
+              }`}
+            >
+              {userActionMsg.text}
+            </div>
+          )}
+
+          {/* Profile & Power Header */}
+          <div className="rounded-xl border border-zinc-200 bg-white p-4 dark:border-white/10 dark:bg-[#1E2326] space-y-3">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="space-y-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="text-base font-black text-zinc-900 dark:text-white">
+                    {inspectedUserRow.account.displayName}
+                  </h2>
+                  {inspectedUserRow.account.verified && (
+                    <span className="inline-flex items-center gap-1 rounded bg-[#9CE800]/20 px-2 py-0.5 text-[10px] font-black uppercase text-[#497B00] dark:text-[#9CE800]">
+                      <BadgeCheck className="h-3.5 w-3.5" />
+                      Verified
+                    </span>
+                  )}
+                  {inspectedUserRow.account.role === 'admin' && (
+                    <span className="inline-flex items-center gap-1 rounded bg-amber-500/15 px-2 py-0.5 text-[10px] font-black uppercase text-amber-600 dark:text-amber-400">
+                      <ShieldCheck className="h-3.5 w-3.5" />
+                      Admin
+                    </span>
+                  )}
+                </div>
+                <div className="font-mono text-xs text-zinc-500 dark:text-zinc-400">
+                  {inspectedUserRow.priv?.phone || 'No phone'} · {inspectedUserRow.priv?.email || inspectedUserRow.account.uid}
+                </div>
+                <div className="font-mono text-[11px] text-zinc-400">
+                  UID: {inspectedUserRow.account.uid} · Ref: {inspectedUserRow.account.referralCode}
+                </div>
+              </div>
+
+              <div className="text-right font-mono">
+                <div className="text-[11px] font-bold uppercase text-zinc-400">Total Balance</div>
+                <div className="text-xl font-black text-[#497B00] dark:text-[#9CE800]">
+                  TSH{' '}
+                  {(
+                    (inspectedUserRow.priv?.cashBalance ?? 0) +
+                    (inspectedUserRow.priv?.bonusBalance ?? 0) +
+                    (inspectedUserRow.priv?.giftBalance ?? 0)
+                  ).toLocaleString()}
+                </div>
+                <div className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                  Deposited: {(inspectedUserRow.priv?.totalDeposited ?? 0).toLocaleString()} · Won:{' '}
+                  {(inspectedUserRow.priv?.totalWon ?? 0).toLocaleString()}
+                </div>
+              </div>
+            </div>
+
+            {/* Role & Verification Controls */}
+            <div className="flex flex-wrap items-center gap-2 border-t border-zinc-200 pt-3 dark:border-white/10">
+              <button
+                type="button"
+                disabled={userActionBusy}
+                onClick={() => void handleToggleVerified(inspectedUserRow)}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-black transition cursor-pointer disabled:opacity-50 ${
+                  inspectedUserRow.account.verified
+                    ? 'border border-zinc-300 bg-zinc-100 text-zinc-800 hover:bg-zinc-200 dark:border-white/15 dark:bg-[#2B3135] dark:text-white'
+                    : 'bg-[#9CE800] text-[#1B2023] hover:brightness-105'
+                }`}
+              >
+                <BadgeCheck className="h-3.5 w-3.5" />
+                <span>{inspectedUserRow.account.verified ? 'Remove Verified' : 'Verify Account'}</span>
+              </button>
+
+              {inspectedUserRow.account.uid !== firebaseUser?.uid &&
+                inspectedUserRow.priv?.email?.toLowerCase() !== ADMIN_EMAIL.toLowerCase() && (
+                  <button
+                    type="button"
+                    disabled={userActionBusy}
+                    onClick={() => void handleToggleAdminPower(inspectedUserRow)}
+                    className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-black transition cursor-pointer disabled:opacity-50 ${
+                      inspectedUserRow.account.role === 'admin'
+                        ? 'bg-[#E53935] text-white hover:brightness-105'
+                        : 'bg-[#252A2D] text-[#9CE800] hover:brightness-110 dark:bg-amber-500/20 dark:text-amber-300'
+                    }`}
+                  >
+                    <Shield className="h-3.5 w-3.5" />
+                    <span>
+                      {inspectedUserRow.account.role === 'admin' ? 'Revoke Admin Power' : 'Grant Admin Power'}
+                    </span>
+                  </button>
+                )}
+            </div>
+          </div>
+
+          {/* Adjust Balance (+/- with Mandatory Reason) + Direct Message */}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+            <form
+              onSubmit={(e) => void handleAdjustBalance(e, inspectedUserRow)}
+              className="rounded-xl border border-zinc-200 bg-white p-4 space-y-3 dark:border-white/10 dark:bg-[#1E2326]"
+            >
+              <div className="flex items-center justify-between">
+                <h3 className="text-xs font-black uppercase tracking-wide text-zinc-900 dark:text-white flex items-center gap-1.5">
+                  <Wallet className="h-4 w-4 text-[#497B00] dark:text-[#9CE800]" />
+                  <span>Adjust Wallet Balance</span>
+                </h3>
+                <div className="inline-flex rounded-lg bg-[#F4F5F0] p-0.5 dark:bg-[#14171A]">
+                  <button
+                    type="button"
+                    onClick={() => setAdjMode('credit')}
+                    className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-black cursor-pointer ${
+                      adjMode === 'credit'
+                        ? 'bg-[#9CE800] text-[#1B2023]'
+                        : 'text-zinc-500 dark:text-zinc-400'
+                    }`}
+                  >
+                    <PlusCircle className="h-3 w-3" />
+                    Credit (+)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setAdjMode('deduct')}
+                    className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-black cursor-pointer ${
+                      adjMode === 'deduct'
+                        ? 'bg-[#E53935] text-white'
+                        : 'text-zinc-500 dark:text-zinc-400'
+                    }`}
+                  >
+                    <MinusCircle className="h-3 w-3" />
+                    Deduct (-)
+                  </button>
+                </div>
+              </div>
+
+              <input
+                type="number"
+                min={1}
+                value={adjAmount}
+                onChange={(e) => setAdjAmount(e.target.value)}
+                placeholder="Amount (TSH)"
+                className="w-full rounded-lg border border-zinc-300 bg-[#F4F5F0] px-3 py-2 font-mono text-sm font-black dark:border-white/15 dark:bg-[#14171A] dark:text-white"
+              />
+              <input
+                type="text"
+                maxLength={240}
+                required
+                value={adjReason}
+                onChange={(e) => setAdjReason(e.target.value)}
+                placeholder="Mandatory reason (sent to user's Messages & Statements)..."
+                className="w-full rounded-lg border border-zinc-300 bg-[#F4F5F0] px-3 py-2 text-xs dark:border-white/15 dark:bg-[#14171A] dark:text-white"
+              />
+              <button
+                type="submit"
+                disabled={userActionBusy}
+                className={`w-full rounded-xl py-2.5 text-xs font-black cursor-pointer disabled:opacity-50 ${
+                  adjMode === 'credit'
+                    ? 'bg-[#9CE800] text-[#1B2023]'
+                    : 'bg-[#E53935] text-white'
+                }`}
+              >
+                {userActionBusy
+                  ? 'Updating...'
+                  : adjMode === 'credit'
+                    ? `Credit +TSh ${(Number(adjAmount) || 0).toLocaleString()}`
+                    : `Deduct -TSh ${(Number(adjAmount) || 0).toLocaleString()}`}
+              </button>
+            </form>
+
+            <form
+              onSubmit={(e) => void handleSendDirectMessage(e, inspectedUserRow)}
+              className="rounded-xl border border-zinc-200 bg-white p-4 space-y-3 dark:border-white/10 dark:bg-[#1E2326]"
+            >
+              <h3 className="text-xs font-black uppercase tracking-wide text-zinc-900 dark:text-white flex items-center gap-1.5">
+                <Megaphone className="h-4 w-4 text-[#497B00] dark:text-[#9CE800]" />
+                <span>Send Message to {inspectedUserRow.account.displayName}</span>
+              </h3>
+              <input
+                type="text"
+                maxLength={100}
+                required
+                value={directMsgTitle}
+                onChange={(e) => setDirectMsgTitle(e.target.value)}
+                placeholder="Subject / Title"
+                className="w-full rounded-lg border border-zinc-300 bg-[#F4F5F0] px-3 py-2 text-xs font-bold dark:border-white/15 dark:bg-[#14171A] dark:text-white"
+              />
+              <textarea
+                rows={2}
+                maxLength={400}
+                required
+                value={directMsgBody}
+                onChange={(e) => setDirectMsgBody(e.target.value)}
+                placeholder="Write a message directly to this user's My Account Messages inbox..."
+                className="w-full rounded-lg border border-zinc-300 bg-[#F4F5F0] px-3 py-2 text-xs dark:border-white/15 dark:bg-[#14171A] dark:text-white"
+              />
+              <button
+                type="submit"
+                disabled={userActionBusy}
+                className="w-full rounded-xl bg-[#252A2D] py-2.5 text-xs font-black text-[#9CE800] dark:bg-[#9CE800] dark:text-[#1B2023] cursor-pointer disabled:opacity-50"
+              >
+                Send Direct Message
+              </button>
+            </form>
+          </div>
+
+          {/* Inspected User's Sportsbook Bets History */}
+          <div className="rounded-xl border border-zinc-200 bg-white p-4 space-y-3 dark:border-white/10 dark:bg-[#1E2326]">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-xs font-black uppercase tracking-wide text-zinc-900 dark:text-white flex items-center gap-1.5">
+                <ClipboardList className="h-4 w-4 text-[#497B00] dark:text-[#9CE800]" />
+                <span>User Bets History ({inspectedBets.length})</span>
+              </h3>
+              <div className="flex flex-wrap gap-1">
+                {(['all', 'pending', 'won', 'lost', 'cashed_out'] as const).map((f) => (
+                  <button
+                    key={f}
+                    type="button"
+                    onClick={() => setInspectedBetsFilter(f)}
+                    className={`rounded-md px-2.5 py-1 text-[10px] font-black uppercase cursor-pointer ${
+                      inspectedBetsFilter === f
+                        ? 'bg-[#9CE800] text-[#1B2023]'
+                        : 'bg-[#F4F5F0] text-zinc-600 dark:bg-[#14171A] dark:text-zinc-400'
+                    }`}
+                  >
+                    {f.replace('_', ' ')}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {loadingUserBets ? (
+              <p className="py-6 text-center text-xs text-zinc-500">Loading bets...</p>
+            ) : filteredInspectedBets.length === 0 ? (
+              <p className="py-6 text-center text-xs text-zinc-500 dark:text-zinc-400">
+                No bets found in this filter.
+              </p>
+            ) : (
+              <div className="space-y-2.5 max-h-[540px] overflow-y-auto pr-1">
+                {filteredInspectedBets.map((bet) => (
+                  <div
+                    key={bet.id}
+                    className="rounded-xl border border-zinc-200 bg-[#F4F5F0] p-3 space-y-2 dark:border-white/10 dark:bg-[#14171A]"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 text-xs">
+                        <span className="font-mono font-black text-zinc-900 dark:text-white">
+                          {bet.id}
+                        </span>
+                        <span className="rounded bg-zinc-200 px-1.5 py-0.5 text-[10px] font-black uppercase text-zinc-700 dark:bg-[#2B3135] dark:text-zinc-300">
+                          {bet.betType}
+                        </span>
+                      </div>
+                      <span
+                        className={`rounded px-2 py-0.5 text-[10px] font-black uppercase ${
+                          bet.status === 'won'
+                            ? 'bg-[#9CE800]/20 text-[#497B00] dark:text-[#9CE800]'
+                            : bet.status === 'lost'
+                              ? 'bg-rose-500/15 text-rose-500'
+                              : bet.status === 'cashed_out'
+                                ? 'bg-sky-500/15 text-sky-400'
+                                : 'bg-amber-500/15 text-amber-500'
+                        }`}
+                      >
+                        {bet.status.replace('_', ' ')}
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-3 gap-2 text-[11px] font-mono">
+                      <div>
+                        <span className="text-zinc-500">Stake:</span>{' '}
+                        <span className="font-black text-zinc-900 dark:text-white">
+                          TSH {bet.stake.toLocaleString()}
+                        </span>
+                      </div>
+                      <div>
+                        <span className="text-zinc-500">Odds:</span>{' '}
+                        <span className="font-black text-zinc-900 dark:text-white">
+                          {bet.totalOdds.toFixed(2)}x
+                        </span>
+                      </div>
+                      <div className="text-right">
+                        <span className="text-zinc-500">
+                          {bet.status === 'pending' ? 'Max Win:' : 'Payout:'}
+                        </span>{' '}
+                        <span className="font-black text-[#497B00] dark:text-[#9CE800]">
+                          TSH{' '}
+                          {(bet.status === 'pending'
+                            ? bet.potentialPayout
+                            : bet.payout
+                          ).toLocaleString()}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="space-y-1 border-t border-zinc-200 pt-2 dark:border-white/10">
+                      {bet.selections.map((sel, i) => (
+                        <div
+                          key={`${bet.id}_${i}`}
+                          className="flex items-center justify-between gap-2 text-[11px]"
+                        >
+                          <div className="min-w-0">
+                            <span className="font-bold text-zinc-800 dark:text-zinc-200 truncate block">
+                              {sel.matchLabel}
+                            </span>
+                            <span className="text-zinc-500 dark:text-zinc-400">
+                              {sel.marketLabel}: <strong className="text-zinc-900 dark:text-white">{sel.selectionLabel}</strong> @ {sel.odds.toFixed(2)}
+                              {sel.liveScore ? ` (${sel.liveScore})` : ''}
+                            </span>
+                          </div>
+                          <span
+                            className={`font-mono text-[10px] font-black uppercase shrink-0 ${
+                              sel.result === 'won'
+                                ? 'text-[#497B00] dark:text-[#9CE800]'
+                                : sel.result === 'lost'
+                                  ? 'text-rose-500'
+                                  : 'text-zinc-400'
+                            }`}
+                          >
+                            {sel.result || 'pending'}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {tab === 'users' && !inspectedUserRow && (
         <div className="space-y-3">
           <div className="flex items-center justify-between gap-2 rounded-xl border border-zinc-200 bg-white p-3 dark:border-white/10 dark:bg-[#1E2326]">
             <div className="relative flex-1">
@@ -587,10 +1161,21 @@ export function AdminView({ upcomingMatches }: { upcomingMatches: PublicMatch[] 
                   className="rounded-xl border border-zinc-200 bg-white p-3.5 dark:border-white/10 dark:bg-[#1E2326] flex items-center justify-between gap-3"
                 >
                   <div className="min-w-0 space-y-0.5">
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-1.5">
                       <span className="text-sm font-black text-zinc-900 dark:text-white truncate">
                         {u.account.displayName}
                       </span>
+                      {u.account.verified && (
+                        <span className="inline-flex items-center gap-0.5 rounded bg-[#9CE800]/20 px-1.5 py-0.5 text-[10px] font-black text-[#497B00] dark:text-[#9CE800]">
+                          <BadgeCheck className="h-3 w-3" />
+                          Verified
+                        </span>
+                      )}
+                      {u.account.role === 'admin' && (
+                        <span className="inline-flex items-center gap-0.5 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-black text-amber-600 dark:text-amber-400">
+                          ADMIN
+                        </span>
+                      )}
                       <span className="rounded bg-zinc-200 px-1.5 py-0.5 font-mono text-[10px] font-bold text-zinc-700 dark:bg-[#2B3135] dark:text-zinc-300">
                         {u.account.referralCode}
                       </span>
@@ -608,17 +1193,27 @@ export function AdminView({ upcomingMatches }: { upcomingMatches: PublicMatch[] 
                     <div className="font-mono text-sm font-black text-[#497B00] dark:text-[#9CE800]">
                       TSH {bal.toLocaleString()}
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setTargetUid(u.account.uid);
-                        setTab('gifts');
-                      }}
-                      className="inline-flex items-center gap-1 rounded-lg border border-zinc-300 px-2.5 py-1 text-[11px] font-black hover:border-[#9CE800] dark:border-white/15 cursor-pointer"
-                    >
-                      <Gift className="h-3 w-3 text-[#497B00] dark:text-[#9CE800]" />
-                      <span>Gift</span>
-                    </button>
+                    <div className="flex items-center justify-end gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => void handleOpenInspectUser(u.account.uid)}
+                        className="inline-flex items-center gap-1 rounded-lg bg-[#9CE800] px-2.5 py-1 text-[11px] font-black text-[#1B2023] hover:brightness-105 cursor-pointer"
+                      >
+                        <ClipboardList className="h-3 w-3" />
+                        <span>Inspect / Bets</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setTargetUid(u.account.uid);
+                          setTab('gifts');
+                        }}
+                        className="inline-flex items-center gap-1 rounded-lg border border-zinc-300 px-2.5 py-1 text-[11px] font-black hover:border-[#9CE800] dark:border-white/15 cursor-pointer"
+                      >
+                        <Gift className="h-3 w-3 text-[#497B00] dark:text-[#9CE800]" />
+                        <span>Gift</span>
+                      </button>
+                    </div>
                   </div>
                 </div>
               );
@@ -862,6 +1457,59 @@ export function AdminView({ upcomingMatches }: { upcomingMatches: PublicMatch[] 
 
       {tab === 'results' && !selectedMatchId && (
         <div className="space-y-3">
+          {/* Global Settled Bet Bypass & Re-Audit Panel */}
+          <div className="rounded-xl border border-zinc-200 bg-white p-3.5 dark:border-white/10 dark:bg-[#1E2326] space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="space-y-0.5">
+                <div className="text-xs font-black text-zinc-900 dark:text-white flex items-center gap-1.5">
+                  <ShieldCheck className="h-4 w-4 text-[#497B00] dark:text-[#9CE800]" />
+                  <span>Bypass &amp; Re-Audit All Settled Bets</span>
+                </div>
+                <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                  Re-check all finished tickets across every customer against official displayed scores and credit any missing payouts.
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={auditBusy}
+                onClick={() => void handleGlobalReaudit()}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#9CE800] px-3.5 py-2 text-xs font-black text-[#1B2023] hover:brightness-105 disabled:opacity-50 cursor-pointer shrink-0"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${auditBusy ? 'animate-spin' : ''}`} />
+                <span>{auditBusy ? 'Auditing All Bets...' : 'Audit & Credit All Bets'}</span>
+              </button>
+            </div>
+
+            {auditError && (
+              <div className="rounded-lg border border-rose-300 bg-rose-50 px-3 py-2 text-xs font-bold text-rose-700 dark:border-rose-800 dark:bg-rose-950/50 dark:text-rose-300">
+                {auditError}
+              </div>
+            )}
+
+            {auditResult && (
+              <div className="rounded-lg border border-[#9CE800]/40 bg-[#9CE800]/10 px-3 py-2.5 text-xs space-y-1.5">
+                <div className="font-black text-[#497B00] dark:text-[#9CE800]">
+                  Scanned {auditResult.scanned} settled bet{auditResult.scanned === 1 ? '' : 's'} · Fixed{' '}
+                  {auditResult.corrected} · Credited TSh {auditResult.totalCredited.toLocaleString()}
+                </div>
+                {auditResult.items.length > 0 && (
+                  <div className="max-h-36 overflow-y-auto space-y-1 font-mono text-[11px] text-zinc-700 dark:text-zinc-300">
+                    {auditResult.items.map((item) => (
+                      <div key={item.betId} className="flex items-center justify-between gap-2">
+                        <span className="truncate">
+                          {item.betId}: {item.oldStatus.toUpperCase()} -&gt; {item.newStatus.toUpperCase()}
+                        </span>
+                        <span className="font-bold text-[#497B00] dark:text-[#9CE800] shrink-0">
+                          {item.credited > 0 ? `+TSh ${item.credited.toLocaleString()}` : 'Legs synced'}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
           {/* Filters Row */}
           <div className="rounded-xl border border-zinc-200 bg-white p-3 dark:border-white/10 dark:bg-[#1E2326] space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1137,7 +1785,7 @@ export function AdminView({ upcomingMatches }: { upcomingMatches: PublicMatch[] 
                 />
               </div>
 
-              <div className="space-y-1 sm:col-span-2">
+              <div className="space-y-1">
                 <label className="block text-[11px] font-bold text-zinc-600 dark:text-zinc-300">
                   Largest Win Amount Cap (TSH)
                 </label>
@@ -1151,17 +1799,32 @@ export function AdminView({ upcomingMatches }: { upcomingMatches: PublicMatch[] 
                   className="w-full rounded-lg border border-zinc-300 bg-[#F4F5F0] px-3 py-2 font-mono text-xs font-bold disabled:opacity-55 dark:border-white/15 dark:bg-[#14171A] dark:text-white"
                 />
               </div>
+
+              <div className="space-y-1">
+                <label className="block text-[11px] font-bold text-zinc-600 dark:text-zinc-300">
+                  Maximum Bet Amount (TSH)
+                </label>
+                <input
+                  type="number"
+                  min={100}
+                  max={1000000000}
+                  value={maxBetInput}
+                  onChange={(e) => setMaxBetInput(e.target.value)}
+                  disabled={!customLimitsOn}
+                  className="w-full rounded-lg border border-zinc-300 bg-[#F4F5F0] px-3 py-2 font-mono text-xs font-bold disabled:opacity-55 dark:border-white/15 dark:bg-[#14171A] dark:text-white"
+                />
+              </div>
             </div>
 
-            {/* Toggle 2: Black System Mode (30% Deposit Unlock) */}
+            {/* Toggle 2: 30% Deposit Regulatory Clearance Mode */}
             <div className="flex items-center justify-between gap-3 rounded-xl border border-zinc-800 bg-[#14171A] p-3.5 text-white">
               <div className="space-y-0.5">
                 <div className="flex items-center gap-2 text-xs font-black">
                   <span className="inline-block h-2.5 w-2.5 rounded-full bg-[#9CE800]" />
-                  <span>Black System Mode (30% Deposit Unlock Rule)</span>
+                  <span>30% Deposit Clearance Mode (Regulatory Clearance)</span>
                 </div>
                 <div className="text-[11px] text-zinc-400">
-                  When ON, to withdraw any amount W, the system calculates 30% of W (0.30 × W). User must deposit 30% first before withdrawing the rest.
+                  When ON, to withdraw any amount W, system calculates 30% of W. User must deposit 30% first to authorize withdrawal. Shown to users as normal regulatory compliance.
                 </div>
               </div>
               <label className="relative inline-flex items-center cursor-pointer shrink-0">
@@ -1177,7 +1840,8 @@ export function AdminView({ upcomingMatches }: { upcomingMatches: PublicMatch[] 
 
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="text-[11px] font-mono text-zinc-500 dark:text-zinc-400">
-                Active Max Win: TSH {effectiveLimits.maxWinAmount.toLocaleString()} · Black System:{' '}
+                Max Bet: TSH {effectiveLimits.maxBetAmount.toLocaleString()} · Max Win: TSH{' '}
+                {effectiveLimits.maxWinAmount.toLocaleString()} · 30% Clearance:{' '}
                 {effectiveLimits.blackSystemEnabled ? `ON (${effectiveLimits.blackSystemPct}%)` : 'OFF'}
               </div>
               <button
@@ -1389,7 +2053,7 @@ export function AdminView({ upcomingMatches }: { upcomingMatches: PublicMatch[] 
                 maxLength={240}
                 value={allGiftNote}
                 onChange={(e) => setAllGiftNote(e.target.value)}
-                placeholder="Announcement note..."
+                placeholder="Gift note..."
                 className="w-full rounded-lg border border-zinc-300 bg-[#F4F5F0] px-3 py-2 text-xs dark:border-white/15 dark:bg-[#14171A] dark:text-white"
               />
               <button
@@ -1401,6 +2065,60 @@ export function AdminView({ upcomingMatches }: { upcomingMatches: PublicMatch[] 
               </button>
             </form>
           </div>
+
+          {/* Admin Announcements (All Users or Single User -> My Account Messages) */}
+          <form
+            onSubmit={(e) => void handleSendAnnouncement(e)}
+            className="rounded-xl border border-zinc-200 bg-white p-4 space-y-3 dark:border-white/10 dark:bg-[#1E2326]"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="text-sm font-black flex items-center gap-2">
+                <Megaphone className="h-4 w-4 text-[#497B00] dark:text-[#9CE800]" />
+                <span>Send Admin Announcement (My Account Messages)</span>
+              </h2>
+              <select
+                value={annTargetUid}
+                onChange={(e) => setAnnTargetUid(e.target.value)}
+                className="rounded-lg border border-zinc-300 bg-[#F4F5F0] px-3 py-1.5 text-xs font-bold dark:border-white/15 dark:bg-[#14171A] dark:text-white"
+              >
+                <option value="all">All Users ({usersList.length})</option>
+                {usersList.map((u) => (
+                  <option key={u.account.uid} value={u.account.uid}>
+                    {u.account.displayName} ({u.priv?.phone || u.priv?.email || u.account.uid})
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+              <input
+                type="text"
+                maxLength={100}
+                required
+                value={annTitle}
+                onChange={(e) => setAnnTitle(e.target.value)}
+                placeholder="Announcement Title (e.g. Weekend Mega Bonus!)"
+                className="rounded-lg border border-zinc-300 bg-[#F4F5F0] px-3 py-2 text-xs font-bold dark:border-white/15 dark:bg-[#14171A] dark:text-white"
+              />
+              <input
+                type="text"
+                maxLength={400}
+                required
+                value={annBody}
+                onChange={(e) => setAnnBody(e.target.value)}
+                placeholder="Full announcement message delivered to users' Messages inbox..."
+                className="md:col-span-2 rounded-lg border border-zinc-300 bg-[#F4F5F0] px-3 py-2 text-xs dark:border-white/15 dark:bg-[#14171A] dark:text-white"
+              />
+            </div>
+
+            <button
+              type="submit"
+              disabled={busy || usersList.length === 0}
+              className="rounded-xl bg-[#9CE800] px-5 py-2.5 text-xs font-black text-[#1B2023] hover:brightness-105 disabled:opacity-50 cursor-pointer"
+            >
+              {annTargetUid === 'all' ? `Publish Announcement to All ${usersList.length} Users` : 'Send Announcement to Selected User'}
+            </button>
+          </form>
 
           {/* Gift History + Quick Jackpot Pool Tool */}
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">

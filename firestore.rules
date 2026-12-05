@@ -30,14 +30,25 @@ service cloud.firestore {
     }
 
     // --- Validation Blueprints ---
+    function isValidAdminRecord(data) {
+      return data.keys().hasAll(['uid', 'whatsapp', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'whatsapp', 'email', 'displayName', 'grantedBy', 'createdAt'])
+        && isValidId(data.uid)
+        && data.whatsapp is string && data.whatsapp.size() >= 6 && data.whatsapp.size() <= 24
+        && (!('email' in data) || (data.email is string && data.email.size() <= 120))
+        && (!('displayName' in data) || (data.displayName is string && data.displayName.size() <= 64))
+        && (!('grantedBy' in data) || (data.grantedBy is string && data.grantedBy.size() <= 128));
+    }
+
     function isValidUserAccount(data) {
       return data.keys().hasAll(['uid', 'displayName', 'referralCode', 'termsAccepted', 'termsVersion', 'role', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['uid', 'displayName', 'referralCode', 'referredBy', 'termsAccepted', 'termsVersion', 'role', 'photoURL', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'referralCode', 'referredBy', 'termsAccepted', 'termsVersion', 'role', 'verified', 'photoURL', 'createdAt', 'updatedAt'])
         && isValidId(data.uid)
         && data.displayName is string && data.displayName.size() >= 2 && data.displayName.size() <= 64
         && data.referralCode is string && data.referralCode.size() >= 4 && data.referralCode.size() <= 24 && data.referralCode.matches('^[A-Z0-9_\\-]+$')
         && (!('referredBy' in data) || (data.referredBy is string && data.referredBy.size() <= 24))
         && (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 512))
+        && (!('verified' in data) || data.verified is bool)
         && data.termsAccepted is bool && data.termsAccepted == true
         && data.termsVersion is string && data.termsVersion.size() >= 1 && data.termsVersion.size() <= 32
         && data.role is string && data.role in ['user', 'admin'];
@@ -108,7 +119,7 @@ service cloud.firestore {
         && data.keys().hasOnly(['id', 'uid', 'type', 'amount', 'status', 'reference', 'provider', 'title', 'detail', 'createdAt'])
         && isValidId(data.id)
         && isValidId(data.uid)
-        && data.type is string && data.type in ['deposit', 'withdrawal', 'winning', 'cashout', 'bonus', 'gift']
+        && data.type is string && data.type in ['deposit', 'withdrawal', 'winning', 'cashout', 'bonus', 'gift', 'adjustment']
         && data.amount is number && data.amount >= 0 && data.amount <= 1000000000
         && data.status is string && data.status in ['pending', 'successful', 'failed', 'approved', 'rejected']
         && data.reference is string && data.reference.size() >= 1 && data.reference.size() <= 128
@@ -136,10 +147,9 @@ service cloud.firestore {
 
     function isValidBet(data) {
       return data.keys().hasAll(['id', 'uid', 'betType', 'stake', 'balanceType', 'totalOdds', 'potentialPayout', 'status', 'payout', 'selections', 'createdAt'])
-        && data.keys().hasOnly(['id', 'uid', 'betType', 'stake', 'originalStake', 'balanceType', 'totalOdds', 'potentialPayout', 'status', 'payout', 'cashedOutAmount', 'partialCashoutTotal', 'cashoutCount', 'selections', 'createdAt', 'settledAt', 'cashedOutAt'])
+        && data.keys().hasOnly(['id', 'uid', 'betType', 'stake', 'originalStake', 'balanceType', 'totalOdds', 'potentialPayout', 'status', 'payout', 'cashedOutAmount', 'partialCashoutTotal', 'cashoutCount', 'selections', 'previousStatus', 'previousPayout', 'reauditedAt', 'createdAt', 'settledAt', 'cashedOutAt'])
         && isValidId(data.id)
         && isValidId(data.uid)
-        && data.uid == request.auth.uid
         && data.betType is string && data.betType in ['single', 'express', 'system']
         && data.stake is number && data.stake >= 100
         && (!('originalStake' in data) || (data.originalStake is number && data.originalStake >= 100))
@@ -151,13 +161,15 @@ service cloud.firestore {
         && (!('cashedOutAmount' in data) || (data.cashedOutAmount is number && data.cashedOutAmount >= 0))
         && (!('partialCashoutTotal' in data) || (data.partialCashoutTotal is number && data.partialCashoutTotal >= 0))
         && (!('cashoutCount' in data) || (data.cashoutCount is number && data.cashoutCount >= 0))
-        && data.selections is list && data.selections.size() >= 1 && data.selections.size() <= 20
+        && (!('previousStatus' in data) || (data.previousStatus is string && data.previousStatus in ['pending', 'won', 'lost', 'void', 'cashed_out']))
+        && (!('previousPayout' in data) || (data.previousPayout is number && data.previousPayout >= 0))
+        && data.selections is list && data.selections.size() >= 1 && data.selections.size() <= 60
         && data.selections[0] is map;
     }
 
     function isValidPublicTicket(data) {
       return data.keys().hasAll(['ticketRef', 'betType', 'stake', 'totalOdds', 'potentialPayout', 'status', 'payout', 'selections', 'createdAt'])
-        && data.keys().hasOnly(['ticketRef', 'betType', 'stake', 'originalStake', 'totalOdds', 'potentialPayout', 'status', 'payout', 'cashedOutAmount', 'partialCashoutTotal', 'selections', 'createdAt', 'settledAt'])
+        && data.keys().hasOnly(['ticketRef', 'betType', 'stake', 'originalStake', 'totalOdds', 'potentialPayout', 'status', 'payout', 'cashedOutAmount', 'partialCashoutTotal', 'selections', 'reauditedAt', 'createdAt', 'settledAt'])
         && isValidId(data.ticketRef)
         && data.betType is string && data.betType in ['single', 'express', 'system']
         && data.stake is number && data.stake >= 100
@@ -168,7 +180,7 @@ service cloud.firestore {
         && data.payout is number && data.payout >= 0
         && (!('cashedOutAmount' in data) || (data.cashedOutAmount is number && data.cashedOutAmount >= 0))
         && (!('partialCashoutTotal' in data) || (data.partialCashoutTotal is number && data.partialCashoutTotal >= 0))
-        && data.selections is list && data.selections.size() >= 1 && data.selections.size() <= 20
+        && data.selections is list && data.selections.size() >= 1 && data.selections.size() <= 60
         && data.selections[0] is map;
     }
 
@@ -203,7 +215,7 @@ service cloud.firestore {
 
     function isValidJackpot(data) {
       return data.keys().hasAll(['id', 'title', 'entryFee', 'pool', 'status', 'matchIds', 'matchLabels', 'isPublic', 'createdAt'])
-        && data.keys().hasOnly(['id', 'title', 'entryFee', 'pool', 'status', 'matchIds', 'matchLabels', 'results', 'isPublic', 'createdAt'])
+        && data.keys().hasOnly(['id', 'title', 'entryFee', 'pool', 'status', 'matchIds', 'matchLabels', 'results', 'dayStr', 'sequence', 'autoCreated', 'endsAt', 'isPublic', 'createdAt'])
         && isValidId(data.id)
         && data.title is string && data.title.size() >= 2 && data.title.size() <= 100
         && data.entryFee is number && data.entryFee >= 500
@@ -212,6 +224,10 @@ service cloud.firestore {
         && data.matchIds is list && data.matchIds.size() >= 1 && data.matchIds.size() <= 15 && data.matchIds[0] is string
         && data.matchLabels is list && data.matchLabels.size() >= 1 && data.matchLabels.size() <= 15 && data.matchLabels[0] is string
         && (!('results' in data) || data.results is map)
+        && (!('dayStr' in data) || (data.dayStr is string && data.dayStr.size() <= 24))
+        && (!('sequence' in data) || (data.sequence is number && data.sequence >= 0))
+        && (!('autoCreated' in data) || data.autoCreated is bool)
+        && (!('endsAt' in data) || (data.endsAt is number && data.endsAt >= 0))
         && data.isPublic is bool && data.isPublic == true;
     }
 
@@ -297,7 +313,7 @@ service cloud.firestore {
         && isValidId(data.uid)
         && data.title is string && data.title.size() >= 1 && data.title.size() <= 100
         && data.body is string && data.body.size() >= 1 && data.body.size() <= 400
-        && data.kind is string && data.kind in ['gift', 'bet', 'deposit', 'referral', 'system']
+        && data.kind is string && data.kind in ['gift', 'bet', 'deposit', 'withdrawal', 'referral', 'jackpot', 'casino', 'announcement', 'account', 'system']
         && data.read is bool;
     }
 
@@ -311,8 +327,8 @@ service cloud.firestore {
     }
 
     function isValidPlatformSettings(data) {
-      return data.keys().hasAll(['id', 'customLimitsEnabled', 'minDeposit', 'maxDeposit', 'minWithdrawal', 'maxWithdrawal', 'maxWinAmount', 'blackSystemEnabled', 'blackSystemPct', 'updatedBy', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'customLimitsEnabled', 'minDeposit', 'maxDeposit', 'minWithdrawal', 'maxWithdrawal', 'maxWinAmount', 'blackSystemEnabled', 'blackSystemPct', 'updatedBy', 'updatedAt'])
+      return data.keys().hasAll(['id', 'customLimitsEnabled', 'minDeposit', 'maxDeposit', 'minWithdrawal', 'maxWithdrawal', 'maxWinAmount', 'maxBetAmount', 'blackSystemEnabled', 'blackSystemPct', 'updatedBy', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'customLimitsEnabled', 'minDeposit', 'maxDeposit', 'minWithdrawal', 'maxWithdrawal', 'maxWinAmount', 'maxBetAmount', 'blackSystemEnabled', 'blackSystemPct', 'updatedBy', 'updatedAt'])
         && isValidId(data.id)
         && data.customLimitsEnabled is bool
         && data.minDeposit is number && data.minDeposit >= 100 && data.minDeposit <= 1000000000
@@ -320,6 +336,7 @@ service cloud.firestore {
         && data.minWithdrawal is number && data.minWithdrawal >= 100 && data.minWithdrawal <= 1000000000
         && data.maxWithdrawal is number && data.maxWithdrawal >= data.minWithdrawal && data.maxWithdrawal <= 1000000000
         && data.maxWinAmount is number && data.maxWinAmount >= 1000 && data.maxWinAmount <= 1000000000
+        && data.maxBetAmount is number && data.maxBetAmount >= 100 && data.maxBetAmount <= 1000000000
         && data.blackSystemEnabled is bool
         && data.blackSystemPct is number && data.blackSystemPct >= 1 && data.blackSystemPct <= 95
         && isValidId(data.updatedBy);
@@ -344,7 +361,20 @@ service cloud.firestore {
     match /admins/{adminId} {
       allow get: if isValidId(adminId) && (isOwner(adminId) || isAdmin());
       allow list: if isAdmin();
-      allow create, update, delete: if false;
+      allow create: if isValidId(adminId)
+        && isAdmin()
+        && isValidAdminRecord(incoming())
+        && incoming().uid == adminId
+        && incoming().createdAt == request.time;
+      allow update: if isValidId(adminId)
+        && isAdmin()
+        && isValidAdminRecord(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt;
+      allow delete: if isValidId(adminId)
+        && isAdmin()
+        && adminId != request.auth.uid
+        && (!('email' in existing()) || existing().email != 'zbunnymd@gmail.com');
     }
 
     match /users/{userId} {
@@ -355,16 +385,21 @@ service cloud.firestore {
         && isValidUserAccount(incoming())
         && incoming().uid == userId
         && incoming().role == 'user'
+        && (!('verified' in incoming()) || incoming().verified == false)
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
       allow update: if isValidId(userId)
-        && isOwner(userId)
         && isValidUserAccount(incoming())
         && incoming().uid == existing().uid
-        && incoming().role == existing().role
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'updatedAt']);
+        && (
+          (isOwner(userId)
+            && incoming().role == existing().role
+            && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'updatedAt'])) ||
+          (isAdmin()
+            && incoming().diff(existing()).affectedKeys().hasOnly(['role', 'verified', 'updatedAt']))
+        );
       allow delete: if false;
 
       match /private/{docId} {
@@ -396,7 +431,8 @@ service cloud.firestore {
               && incoming().updatedAt == request.time
               && (
                 (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['giftBalance', 'updatedAt']) && incoming().giftBalance >= existing().giftBalance) ||
-                (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['cashBalance', 'updatedAt']) && incoming().cashBalance >= existing().cashBalance) ||
+                (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['cashBalance', 'updatedAt']) && incoming().cashBalance >= 0) ||
+                (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['cashBalance', 'totalWon', 'updatedAt']) && incoming().cashBalance >= existing().cashBalance && incoming().totalWon >= existing().totalWon) ||
                 (isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['phone', 'cashBalance', 'bonusBalance', 'giftBalance', 'wageringRequired', 'wageringProgress', 'firstDepositClaimed', 'totalDeposited', 'totalWon', 'referralEarnings', 'blackSystemCredit', 'updatedAt']))
               )) ||
             (docId == 'prefs'
@@ -487,7 +523,7 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // Sportsbook Bets (Supports Settlement + Full & Partial Cash Out)
+    // Sportsbook Bets (Supports Settlement, Re-Audit Correction + Full & Partial Cash Out)
     match /bets/{betId} {
       allow get: if isValidId(betId) && (isAdmin() || (isSignedIn() && existing().uid == request.auth.uid));
       allow list: if isAdmin() || (isSignedIn() && existing().uid == request.auth.uid);
@@ -495,17 +531,30 @@ service cloud.firestore {
         && isSignedIn()
         && isValidBet(incoming())
         && incoming().id == betId
+        && incoming().uid == request.auth.uid
         && incoming().status == 'pending'
         && incoming().payout == 0
         && incoming().createdAt == request.time;
       allow update: if isValidId(betId)
         && isSignedIn()
-        && existing().uid == request.auth.uid
-        && existing().status == 'pending'
         && isValidBet(incoming())
+        && incoming().id == existing().id
         && incoming().uid == existing().uid
         && incoming().createdAt == existing().createdAt
-        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'payout', 'cashedOutAmount', 'partialCashoutTotal', 'cashoutCount', 'originalStake', 'stake', 'potentialPayout', 'settledAt', 'cashedOutAt', 'selections']);
+        && (
+          (existing().uid == request.auth.uid
+            && existing().status == 'pending'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'payout', 'cashedOutAmount', 'partialCashoutTotal', 'cashoutCount', 'originalStake', 'stake', 'potentialPayout', 'settledAt', 'cashedOutAt', 'selections'])) ||
+          ((isAdmin() || existing().uid == request.auth.uid)
+            && existing().status != 'cashed_out'
+            && existing().status != 'pending'
+            && incoming().status in ['won', 'lost', 'void']
+            && incoming().stake == existing().stake
+            && incoming().totalOdds == existing().totalOdds
+            && incoming().payout >= existing().payout
+            && incoming().reauditedAt == request.time
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'payout', 'settledAt', 'selections', 'previousStatus', 'previousPayout', 'reauditedAt']))
+        );
       allow delete: if false;
     }
 
@@ -520,11 +569,17 @@ service cloud.firestore {
         && incoming().createdAt == request.time;
       allow update: if isValidId(ticketRef)
         && isSignedIn()
-        && existing().status == 'pending'
         && isValidPublicTicket(incoming())
         && incoming().ticketRef == existing().ticketRef
         && incoming().createdAt == existing().createdAt
-        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'payout', 'cashedOutAmount', 'partialCashoutTotal', 'stake', 'potentialPayout', 'settledAt', 'selections']);
+        && (
+          (existing().status == 'pending'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'payout', 'cashedOutAmount', 'partialCashoutTotal', 'stake', 'potentialPayout', 'settledAt', 'selections'])) ||
+          (existing().status != 'cashed_out'
+            && incoming().status in ['won', 'lost', 'void']
+            && incoming().payout >= existing().payout
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'payout', 'cashedOutAmount', 'partialCashoutTotal', 'stake', 'potentialPayout', 'settledAt', 'selections', 'reauditedAt']))
+        );
       allow delete: if false;
     }
 
@@ -671,7 +726,7 @@ service cloud.firestore {
       allow update, delete: if false;
     }
 
-    // Notifications
+    // Notifications / Account Messages
     match /notifications/{notifId} {
       allow get: if isValidId(notifId) && (isAdmin() || (isSignedIn() && existing().uid == request.auth.uid));
       allow list: if isAdmin() || (isSignedIn() && existing().uid == request.auth.uid);

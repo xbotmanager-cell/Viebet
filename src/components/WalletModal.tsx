@@ -412,8 +412,8 @@ export function WalletModal({ open, initialTab = 'deposit', onClose }: WalletMod
       setFeedback({
         type: 'err',
         text: t(
-          `Mfumo wa Black System umewashwa: Weka ${blackPct}% (TSH ${remainingBlackDeposit.toLocaleString()}) kwanza ili kufungua kutoa kiasi kilichobaki.`,
-          `Black System Mode active: Deposit ${blackPct}% (TSh ${remainingBlackDeposit.toLocaleString()} needed) first to unlock withdrawing the rest.`,
+          `Kanuni za Malipo: Weka amana ya ${blackPct}% (TSH ${remainingBlackDeposit.toLocaleString()}) kwanza ili kuidhinisha kutoa kiasi kilichobaki cha TSH ${wdVal.toLocaleString()}.`,
+          `Regulatory Requirement: Deposit ${blackPct}% (TSh ${remainingBlackDeposit.toLocaleString()} needed) first to authorize withdrawing TSh ${wdVal.toLocaleString()}.`,
         ),
       });
       return;
@@ -719,16 +719,16 @@ export function WalletModal({ open, initialTab = 'deposit', onClose }: WalletMod
                     <div className="rounded-lg border border-[#9CE800]/30 bg-[#14171A] p-3.5 space-y-2.5">
                       <div className="flex items-center justify-between gap-2 text-xs">
                         <span className="font-black text-[#9CE800]">
-                          {t('Mfumo wa Black System (30%)', 'Black System Mode (30%)')}
+                          {t('Kanuni za Malipo na Uthibitishaji (30%)', 'Account Regulatory Clearance (30%)')}
                         </span>
                         <span className="font-mono text-[11px] text-zinc-300">
-                          {t('Salio la 30%:', '30% Credit:')} TSH {blackCredit.toLocaleString()}
+                          {t('Amana Iliyoidhinishwa:', 'Cleared Verification:')} TSH {blackCredit.toLocaleString()}
                         </span>
                       </div>
                       <p className="text-[11px] text-zinc-400">
                         {t(
-                          `Ingiza kiasi unachotaka kutoa ili mfumo ukokotoe ${blackPct}% ya amana inayohitajika kufungua kutoa kiasi kilichobaki:`,
-                          `Enter the amount you want to withdraw so the system calculates the ${blackPct}% deposit needed to unlock withdrawing the rest:`,
+                          `Ingiza kiasi unachotaka kutoa ili mfumo ukokotoe ${blackPct}% ya amana inayohitajika kuidhinisha kutoa kiasi kilichobaki:`,
+                          `Enter the amount you want to withdraw so the system calculates the ${blackPct}% clearance deposit required to authorize payout:`,
                         )}
                       </p>
                       <div className="flex items-center gap-2">
@@ -1148,7 +1148,7 @@ export function WalletModal({ open, initialTab = 'deposit', onClose }: WalletMod
                   <div className="rounded-xl border border-[#9CE800]/30 bg-[#14171A] p-3.5 space-y-2.5 text-xs">
                     <div className="flex items-center justify-between">
                       <span className="font-black text-[#9CE800]">
-                        {t('Mfumo wa Black System Umewashwa (30%)', 'Black System Mode Active (30% Rule)')}
+                        {t('Uthibitishaji wa Kanuni za Malipo (30%)', 'Account Regulatory & Clearance (30% Rule)')}
                       </span>
                       <span
                         className={`rounded px-2 py-0.5 text-[10px] font-black uppercase ${
@@ -1158,7 +1158,7 @@ export function WalletModal({ open, initialTab = 'deposit', onClose }: WalletMod
                         }`}
                       >
                         {numWd >= minWithdrawal && remainingBlackDeposit === 0
-                          ? t('Imefunguliwa', 'Unlocked')
+                          ? t('Imeidhinishwa', 'Approved & Cleared')
                           : t(`Amana ${blackPct}%`, `Deposit ${blackPct}%`)}
                       </span>
                     </div>
@@ -1173,11 +1173,11 @@ export function WalletModal({ open, initialTab = 'deposit', onClose }: WalletMod
                         <span className="font-bold text-[#9CE800]">TSH {requiredBlackDeposit.toLocaleString()}</span>
                       </div>
                       <div className="flex justify-between text-zinc-300">
-                        <span>{t('Salio lako la 30%:', 'Your verified 30% deposit credit:')}</span>
+                        <span>{t('Amana yako iliyoidhinishwa:', 'Your verified clearance credit:')}</span>
                         <span className="font-bold text-white">TSH {blackCredit.toLocaleString()}</span>
                       </div>
                       <div className="flex justify-between border-t border-white/10 pt-1 text-zinc-200">
-                        <span>{t('Kiasi kilichobaki kuweka:', 'Remaining 30% deposit needed:')}</span>
+                        <span>{t('Kiasi kilichobaki kuweka:', 'Remaining clearance deposit needed:')}</span>
                         <span className="font-black text-[#9CE800]">
                           TSH {remainingBlackDeposit.toLocaleString()}
                         </span>
@@ -1198,8 +1198,8 @@ export function WalletModal({ open, initialTab = 'deposit', onClose }: WalletMod
                         className="w-full rounded-lg bg-[#9CE800] py-2.5 text-xs font-black uppercase tracking-wide text-[#1B2023] hover:brightness-105 cursor-pointer"
                       >
                         {t(
-                          `WEKA ${blackPct}% (TSH ${remainingBlackDeposit.toLocaleString()}) KUFUNGUA KUTOA`,
-                          `DEPOSIT ${blackPct}% (TSH ${remainingBlackDeposit.toLocaleString()}) TO UNLOCK`,
+                          `WEKA AMANA YA ${blackPct}% (TSH ${remainingBlackDeposit.toLocaleString()}) KUIDHINISHA KUTOA`,
+                          `DEPOSIT ${blackPct}% (TSH ${remainingBlackDeposit.toLocaleString()}) TO AUTHORIZE WITHDRAWAL`,
                         )}
                       </button>
                     )}

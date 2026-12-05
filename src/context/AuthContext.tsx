@@ -8,6 +8,7 @@ import {
 } from 'firebase/auth';
 import {
   collection,
+  deleteDoc,
   doc,
   getDoc,
   getDocs,
@@ -35,11 +36,9 @@ import {
   handleFirestoreError,
 } from '../lib/firebase';
 import {
-  buildCombinations,
   computeBetMetrics,
-  computeVatBreakdown,
+  evaluateBetOutcome,
   getFirstDepositBonus,
-  getWinBonusPercent,
 } from '../lib/codes';
 import { useCelebration } from './CelebrationContext';
 import { useTheme } from './ThemeContext';
@@ -85,6 +84,21 @@ interface CashOutResult {
   fullCashout: boolean;
   newRemainingStake: number;
   newPotentialPayout: number;
+}
+
+export interface ReauditResultSummary {
+  scanned: number;
+  corrected: number;
+  totalCredited: number;
+  items: {
+    betId: string;
+    uid: string;
+    oldStatus: string;
+    newStatus: string;
+    oldPayout: number;
+    newPayout: number;
+    credited: number;
+  }[];
 }
 
 interface AuthContextValue {
@@ -137,6 +151,7 @@ interface AuthContextValue {
     selections: BetSelectionItem[];
   }) => Promise<BetRecord>;
   settlePendingBets: () => Promise<void>;
+  reauditSettledBets: (scope?: 'mine' | 'all') => Promise<ReauditResultSummary>;
   cashOutBet: (params: {
     bet: BetRecord;
     mode: 'full' | 'partial';
@@ -164,6 +179,7 @@ interface AuthContextValue {
     picks: Record<string, '1' | 'X' | '2'>;
   }) => Promise<void>;
   claimReferralRewards: () => Promise<number>;
+  markNotificationRead: (notifId: string) => Promise<void>;
   markAllNotificationsRead: () => Promise<void>;
   updateProfileInfo: (params: { displayName: string; phone: string }) => Promise<void>;
   updatePreferences: (patch: Partial<UserPreferences>) => Promise<void>;
@@ -171,6 +187,26 @@ interface AuthContextValue {
   seedInitialJackpots: (upcomingMatches: { matchId: string; label: string }[]) => Promise<void>;
   sendGiftToUser: (targetUid: string, targetLabel: string, amount: number, note?: string) => Promise<void>;
   sendGiftToAllUsers: (amount: number, note?: string) => Promise<number>;
+  fetchUserBetsForAdmin: (targetUid: string) => Promise<BetRecord[]>;
+  adjustUserBalance: (params: {
+    targetUid: string;
+    targetName: string;
+    delta: number;
+    reason: string;
+  }) => Promise<number>;
+  setUserVerified: (params: { targetUid: string; verified: boolean }) => Promise<void>;
+  setUserAdminPower: (params: {
+    targetUid: string;
+    targetEmail?: string;
+    targetName?: string;
+    targetPhone?: string;
+    grant: boolean;
+  }) => Promise<void>;
+  sendAdminAnnouncement: (params: {
+    targetUid?: string | 'all';
+    title: string;
+    message: string;
+  }) => Promise<number>;
   createJackpotPool: (
     title: string,
     entryFee: number,
@@ -218,12 +254,18 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [coinFlips, setCoinFlips] = useState<CoinFlipBetRecord[]>([]);
   const [referrals, setReferrals] = useState<ReferralRecord[]>([]);
   const [jackpots, setJackpots] = useState<JackpotPool[]>([]);
+  const [firestoreJackpots, setFirestoreJackpots] = useState<JackpotPool[]>([]);
+  const [dailyServerJackpots, setDailyServerJackpots] = useState<JackpotPool[]>([]);
   const [jackpotEntries, setJackpotEntries] = useState<JackpotEntryRecord[]>([]);
   const [notifications, setNotifications] = useState<NotificationRecord[]>([]);
+  const [hasAdminDoc, setHasAdminDoc] = useState(false);
   const [paymentSettings, setPaymentSettings] = useState<PlatformPaymentSettings>(DEFAULT_PAYMENT_SETTINGS);
   const [authError, setAuthError] = useState<string | null>(null);
 
   const claimingDepositsRef = useRef(new Set<string>());
+  const autoAuditedIdsRef = useRef(new Set<string>());
+  const reauditInFlightRef = useRef(false);
+  const settlingJackpotEntriesRef = useRef(new Set<string>());
   const effectiveLimits = getEffectiveLimits(paymentSettings);
 
   useEffect(() => {
@@ -239,6 +281,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setFirebaseUser(user);
       setAuthReady(true);
       if (!user) {
+        autoAuditedIdsRef.current.clear();
+        settlingJackpotEntriesRef.current.clear();
+        setHasAdminDoc(false);
         setAccount(null);
         setPrivateInfo(null);
         setProfileChecked(true);
@@ -303,20 +348,97 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     [],
   );
 
-  // Public jackpots listener
+  const sendUserMessage = useCallback(
+    async (params: {
+      uid: string;
+      title: string;
+      body: string;
+      kind: NotificationRecord['kind'];
+    }) => {
+      const notifId = makeId('ntf');
+      try {
+        await setDoc(doc(db, 'notifications', notifId), {
+          id: notifId,
+          uid: params.uid,
+          title: params.title.trim().slice(0, 100) || 'Account Notification',
+          body: params.body.trim().slice(0, 400) || 'Event recorded on your VieBet account.',
+          kind: params.kind,
+          read: false,
+          createdAt: serverTimestamp(),
+        });
+      } catch {
+        // non-blocking message delivery
+      }
+    },
+    [],
+  );
+
+  // Public jackpots listener + Daily Auto-Created Jackpots sync
   useEffect(() => {
     const q = query(collection(db, 'jackpots'), where('isPublic', '==', true));
     const unsub = onSnapshot(
       q,
       (snap) => {
         const rows = snap.docs.map((d) => d.data() as JackpotPool);
-        rows.sort((a, b) => (a.status === b.status ? b.pool - a.pool : a.status === 'open' ? -1 : 1));
-        setJackpots(rows);
+        setFirestoreJackpots(rows);
       },
       (err) => handleFirestoreError(err, OperationType.LIST, 'jackpots'),
     );
     return () => unsub();
   }, []);
+
+  useEffect(() => {
+    let active = true;
+    const loadDailyJackpots = async () => {
+      try {
+        const res = await fetch('/api/jackpots/daily');
+        if (!res.ok) return;
+        const data = (await res.json()) as { jackpots?: JackpotPool[] };
+        if (active && Array.isArray(data.jackpots)) {
+          setDailyServerJackpots(data.jackpots);
+        }
+      } catch {
+        // ignore transient poll error
+      }
+    };
+    void loadDailyJackpots();
+    const id = window.setInterval(() => void loadDailyJackpots(), 8000);
+    return () => {
+      active = false;
+      window.clearInterval(id);
+    };
+  }, []);
+
+  useEffect(() => {
+    const map = new Map<string, JackpotPool>();
+    for (const jp of firestoreJackpots) {
+      map.set(jp.id, jp);
+    }
+    for (const sjp of dailyServerJackpots) {
+      const existing = map.get(sjp.id);
+      if (existing) {
+        map.set(sjp.id, {
+          ...existing,
+          status: sjp.status === 'settled' ? 'settled' : existing.status,
+          results: sjp.results ?? existing.results,
+          pool: Math.max(existing.pool, sjp.pool),
+          endsAt: sjp.endsAt ?? existing.endsAt,
+          dayStr: sjp.dayStr ?? existing.dayStr,
+          sequence: sjp.sequence ?? existing.sequence,
+          autoCreated: true,
+          matches: sjp.matches,
+        });
+      } else {
+        map.set(sjp.id, sjp);
+      }
+    }
+    const merged = [...map.values()].sort((a, b) => {
+      if (a.status !== b.status) return a.status === 'open' ? -1 : 1;
+      if (a.status === 'open') return b.pool - a.pool;
+      return String(b.id).localeCompare(String(a.id));
+    });
+    setJackpots(merged);
+  }, [firestoreJackpots, dailyServerJackpots]);
 
   // Platform payment / limit / Black System settings listener + backend fallback
   useEffect(() => {
@@ -365,6 +487,18 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           setProfileChecked(true);
         },
         (err) => handleFirestoreError(err, OperationType.GET, `users/${uid}`),
+      ),
+    );
+
+    unsubs.push(
+      onSnapshot(
+        doc(db, 'admins', uid),
+        (snap) => {
+          setHasAdminDoc(snap.exists());
+        },
+        () => {
+          setHasAdminDoc(false);
+        },
       ),
     );
 
@@ -528,7 +662,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     return () => unsubs.forEach((fn) => fn());
   }, [authReady, firebaseUser, setThemePref, setSoundEnabled]);
 
-  const isAdmin = Boolean(firebaseUser?.email === ADMIN_EMAIL && firebaseUser?.emailVerified);
+  const isAdmin = Boolean(
+    firebaseUser?.emailVerified &&
+      (firebaseUser.email === ADMIN_EMAIL || hasAdminDoc),
+  );
   const needsOnboarding = Boolean(firebaseUser && profileChecked && (!account || !privateInfo));
 
   const clearAuthError = useCallback(() => setAuthError(null), []);
@@ -687,8 +824,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           handleFirestoreError(err, OperationType.CREATE, `referrals/${refId}`);
         }
       }
+
+      await sendUserMessage({
+        uid,
+        title: 'Welcome to VieBet!',
+        body: `Hi ${cleanName}, your account is active with Referral Code ${myRefCode}. Every bet, deposit, gift & announcement appears here in Messages.`,
+        kind: 'account',
+      });
     },
-    [firebaseUser],
+    [firebaseUser, sendUserMessage],
   );
 
   // Malipo PayWay Only Deposit Initiation — NEVER credits balance without verified backend callback
@@ -775,6 +919,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         detail: `Awaiting payment confirmation for ${cleanPhone}`,
       });
 
+      await sendUserMessage({
+        uid: firebaseUser.uid,
+        title: 'Deposit Initiated',
+        body: `Malipo PayWay request for TSh ${cleanAmount.toLocaleString()} (${cleanPhone}) is waiting for payment confirmation.`,
+        kind: 'deposit',
+      });
+
       return {
         depositId: depId,
         txRef: initData.txRef,
@@ -792,6 +943,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       effectiveLimits.blackSystemEnabled,
       getAuthToken,
       writeTransaction,
+      sendUserMessage,
     ],
   );
 
@@ -844,6 +996,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           provider: 'Malipo PayWay',
           title: 'Malipo PayWay Deposit Failed',
           detail: data.failureReason || 'Payment declined or expired.',
+        });
+
+        await sendUserMessage({
+          uid: firebaseUser.uid,
+          title: 'Deposit Failed',
+          body: `Deposit of TSh ${deposit.amount.toLocaleString()} failed: ${data.failureReason || 'Payment declined or expired.'}`,
+          kind: 'deposit',
         });
 
         return {
@@ -935,6 +1094,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             });
           }
 
+          await sendUserMessage({
+            uid: firebaseUser.uid,
+            title: 'Deposit Confirmed!',
+            body:
+              grantedBonus > 0
+                ? `TSh ${deposit.amount.toLocaleString()} deposited + TSh ${grantedBonus.toLocaleString()} Welcome Bonus credited via Malipo PayWay.`
+                : `TSh ${deposit.amount.toLocaleString()} credited to your wallet via Malipo PayWay (${data.malipopayRef || txRef}).`,
+            kind: 'deposit',
+          });
+
           triggerCelebration({
             kind: 'deposit_completed',
             title: 'Deposit Confirmed!',
@@ -973,6 +1142,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       effectiveLimits.blackSystemEnabled,
       getAuthToken,
       writeTransaction,
+      sendUserMessage,
       triggerCelebration,
     ],
   );
@@ -1026,7 +1196,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (required30 > 0 && (privateInfo.blackSystemCredit ?? 0) < required30) {
         const remaining = required30 - (privateInfo.blackSystemCredit ?? 0);
         throw new Error(
-          `Black System Mode: Deposit ${effectiveLimits.blackSystemPct}% (TSh ${remaining.toLocaleString()} more needed) before withdrawing.`,
+          `Uthibitishaji wa Kanuni: Weka amana ya ${effectiveLimits.blackSystemPct}% (TSh ${remaining.toLocaleString()} inahitajika) kabla ya kuidhinisha kutoa. (Regulatory requirement: Deposit ${effectiveLimits.blackSystemPct}% to authorize withdrawal).`,
         );
       }
 
@@ -1062,7 +1232,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           const currentBlackCredit = cur.blackSystemCredit ?? 0;
           if (required30 > 0 && currentBlackCredit < required30) {
             throw new Error(
-              `Black System Mode: Deposit ${effectiveLimits.blackSystemPct}% (TSh ${(required30 - currentBlackCredit).toLocaleString()} more needed) first.`,
+              `Uthibitishaji wa Kanuni: Weka amana ya ${effectiveLimits.blackSystemPct}% (TSh ${(required30 - currentBlackCredit).toLocaleString()} inahitajika) kabla ya kuidhinisha kutoa.`,
             );
           }
 
@@ -1106,7 +1276,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
         if (
           err instanceof Error &&
-          (err.message.includes('Insufficient') || err.message.includes('Black System'))
+          (err.message.includes('Insufficient') ||
+            err.message.includes('Kanuni') ||
+            err.message.includes('Regulatory') ||
+            err.message.includes('Black System'))
         ) {
           throw err;
         }
@@ -1124,20 +1297,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         detail: `Waiting approval for payout to ${cleanPhone}`,
       });
 
-      const notifId = makeId('ntf');
-      try {
-        await setDoc(doc(db, 'notifications', notifId), {
-          id: notifId,
-          uid: firebaseUser.uid,
-          title: 'Withdrawal Waiting Approval',
-          body: `Malipo PayWay payout of TSh ${cleanAmount.toLocaleString()} to ${cleanPhone} is pending approval.`,
-          kind: 'deposit',
-          read: false,
-          createdAt: serverTimestamp(),
-        });
-      } catch {
-        // non-blocking
-      }
+      await sendUserMessage({
+        uid: firebaseUser.uid,
+        title: 'Withdrawal Waiting Approval',
+        body: `Malipo PayWay payout of TSh ${cleanAmount.toLocaleString()} to ${cleanPhone} is pending admin approval.`,
+        kind: 'withdrawal',
+      });
     },
     [
       firebaseUser,
@@ -1149,6 +1314,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       effectiveLimits.blackSystemPct,
       getAuthToken,
       writeTransaction,
+      sendUserMessage,
     ],
   );
 
@@ -1200,21 +1366,17 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           });
         }
 
-        const notifId = makeId('ntf');
-        await setDoc(doc(db, 'notifications', notifId), {
-          id: notifId,
+        await sendUserMessage({
           uid: w.uid,
           title: 'Withdrawal Approved & Paid',
-          body: `TSh ${w.amount.toLocaleString()} payout sent via Malipo PayWay to ${w.phone}.`,
-          kind: 'deposit',
-          read: false,
-          createdAt: serverTimestamp(),
+          body: `TSh ${w.amount.toLocaleString()} payout approved and sent via Malipo PayWay to ${w.phone}.`,
+          kind: 'withdrawal',
         });
       } catch (err) {
         handleFirestoreError(err, OperationType.UPDATE, `withdrawals/${w.id}`);
       }
     },
-    [firebaseUser, isAdmin, writeTransaction],
+    [firebaseUser, isAdmin, writeTransaction, sendUserMessage],
   );
 
   const rejectWithdrawal = useCallback(
@@ -1275,21 +1437,17 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           });
         }
 
-        const notifId = makeId('ntf');
-        await setDoc(doc(db, 'notifications', notifId), {
-          id: notifId,
+        await sendUserMessage({
           uid: w.uid,
           title: 'Withdrawal Refunded',
-          body: `TSh ${w.amount.toLocaleString()} returned to your Wallet (${note}).`,
-          kind: 'deposit',
-          read: false,
-          createdAt: serverTimestamp(),
+          body: `TSh ${w.amount.toLocaleString()} was returned to your Wallet (${note}).`,
+          kind: 'withdrawal',
         });
       } catch (err) {
         handleFirestoreError(err, OperationType.UPDATE, `withdrawals/${w.id}`);
       }
     },
-    [firebaseUser, isAdmin, writeTransaction],
+    [firebaseUser, isAdmin, writeTransaction, sendUserMessage],
   );
 
   const updatePaymentSettings = useCallback(
@@ -1322,6 +1480,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         minWithdrawal: Math.round(next.minWithdrawal),
         maxWithdrawal: Math.round(next.maxWithdrawal),
         maxWinAmount: Math.round(next.maxWinAmount),
+        maxBetAmount: Math.round(next.maxBetAmount),
         blackSystemEnabled: Boolean(next.blackSystemEnabled),
         blackSystemPct: Math.min(95, Math.max(1, Math.round(next.blackSystemPct || 30))),
         updatedBy: firebaseUser.uid,
@@ -1389,7 +1548,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   );
 
   const syncPublicTicket = useCallback(
-    async (bet: BetRecord) => {
+    async (bet: BetRecord, markReaudited = false) => {
       const token = await getAuthToken();
       if (!token) return;
       await fetch('/api/tickets/sync', {
@@ -1407,7 +1566,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }).catch(() => undefined);
 
       // Update sanitized Firestore public_tickets doc
-      await updateDoc(doc(db, 'public_tickets', bet.id), {
+      const patch: Record<string, unknown> = {
         status: bet.status,
         payout: bet.payout,
         cashedOutAmount: bet.cashedOutAmount ?? 0,
@@ -1416,7 +1575,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         potentialPayout: bet.potentialPayout,
         selections: bet.selections,
         settledAt: serverTimestamp(),
-      }).catch(() => undefined);
+      };
+      if (markReaudited) {
+        patch.reauditedAt = serverTimestamp();
+      }
+      await updateDoc(doc(db, 'public_tickets', bet.id), patch).catch(() => undefined);
     },
     [getAuthToken],
   );
@@ -1432,11 +1595,19 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       selections: BetSelectionItem[];
     }): Promise<BetRecord> => {
       if (!firebaseUser || !privateInfo) throw new Error('Sign in to place bets.');
-      if (selections.length === 0 || selections.length > 20) {
-        throw new Error('Select 1 to 20 outcomes.');
+      if (selections.length === 0 || selections.length > 60) {
+        throw new Error(
+          selections.length > 60
+            ? `Maximum 60 legs allowed per bet (${selections.length} selected). Please reduce teams or selections.`
+            : 'Select at least 1 outcome to place a bet.',
+        );
       }
       const cleanStake = Math.round(stake);
-      if (cleanStake < 100) throw new Error('Minimum stake is TSh 100.');
+      if (cleanStake < 100 || cleanStake > effectiveLimits.maxBetAmount) {
+        throw new Error(
+          `Kiasi cha dau lazima kiwe kati ya TSh 100 na TSh ${effectiveLimits.maxBetAmount.toLocaleString()}.`,
+        );
+      }
       if (betType === 'system' && selections.length < 3) {
         throw new Error('System bets require at least 3 selections.');
       }
@@ -1447,6 +1618,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         selections.map((s) => s.odds),
         effectiveLimits.maxWinAmount,
       );
+      if (
+        effectiveLimits.maxWinAmount > 0 &&
+        metrics.uncappedPotentialPayout > effectiveLimits.maxWinAmount
+      ) {
+        throw new Error(
+          `Potential payout (TSh ${metrics.uncappedPotentialPayout.toLocaleString()}) exceeds Max Win limit of TSh ${effectiveLimits.maxWinAmount.toLocaleString()}. Please reduce teams or lower your stake.`,
+        );
+      }
+      const finalPotentialPayout = metrics.uncappedPotentialPayout;
       const betId = `VB_${Date.now().toString(36).toUpperCase()}_${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
       const cleanSelections: BetSelectionItem[] = selections.map((s) => ({ ...s, result: 'pending' }));
 
@@ -1461,7 +1641,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           originalStake: cleanStake,
           balanceType: 'cash',
           totalOdds: metrics.totalOdds,
-          potentialPayout: metrics.potentialPayout,
+          potentialPayout: finalPotentialPayout,
           status: 'pending',
           payout: 0,
           partialCashoutTotal: 0,
@@ -1489,7 +1669,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             stake: cleanStake,
             originalStake: cleanStake,
             totalOdds: metrics.totalOdds,
-            potentialPayout: metrics.potentialPayout,
+            potentialPayout: finalPotentialPayout,
             status: 'pending',
             payout: 0,
             selections: cleanSelections,
@@ -1503,7 +1683,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         stake: cleanStake,
         originalStake: cleanStake,
         totalOdds: metrics.totalOdds,
-        potentialPayout: metrics.potentialPayout,
+        potentialPayout: finalPotentialPayout,
         status: 'pending',
         payout: 0,
         selections: cleanSelections,
@@ -1518,7 +1698,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         originalStake: cleanStake,
         balanceType: 'cash',
         totalOdds: metrics.totalOdds,
-        potentialPayout: metrics.potentialPayout,
+        potentialPayout: finalPotentialPayout,
         status: 'pending',
         payout: 0,
         partialCashoutTotal: 0,
@@ -1529,8 +1709,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       triggerCelebration({
         kind: 'bet_placed',
         title: 'Bet Placed Successfully!',
-        subtitle: `Ticket ${betId} · Potential return TSh ${metrics.potentialPayout.toLocaleString()}`,
+        subtitle: `Ticket ${betId} · Potential return TSh ${finalPotentialPayout.toLocaleString()}`,
         amount: cleanStake,
+      });
+
+      void sendUserMessage({
+        uid: firebaseUser.uid,
+        title: `Bet Placed (${betType.toUpperCase()})`,
+        body: `Ticket ${betId} placed for TSh ${cleanStake.toLocaleString()} at ${metrics.totalOdds}x (${cleanSelections.length} leg${cleanSelections.length > 1 ? 's' : ''}). Potential return: TSh ${finalPotentialPayout.toLocaleString()}.`,
+        kind: 'bet',
       });
 
       return newBet;
@@ -1539,10 +1726,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       firebaseUser,
       privateInfo,
       effectiveLimits.maxWinAmount,
+      effectiveLimits.maxBetAmount,
       deductWallet,
       creditWallet,
       getAuthToken,
       triggerCelebration,
+      sendUserMessage,
     ],
   );
 
@@ -1581,9 +1770,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
     for (const bet of pending) {
       let allFinished = true;
-      let anyLost = false;
-      let effectiveOdds = 1;
-      let wonCount = 0;
 
       const updatedSelections: BetSelectionItem[] = bet.selections.map((sel) => {
         const key = `${sel.matchId}::${sel.marketKey}::${sel.selectionKey}`;
@@ -1598,12 +1784,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             clockLabel: out?.clockLabel ?? sel.clockLabel,
           };
         }
-        const legRes = out.state ?? 'lost';
-        if (legRes === 'lost') anyLost = true;
-        else if (legRes === 'won') {
-          effectiveOdds *= sel.odds;
-          wonCount += 1;
-        }
+        const legRes = out.state ?? 'void';
         return {
           ...sel,
           result: legRes,
@@ -1615,42 +1796,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
       if (!allFinished) continue;
 
-      let status: 'won' | 'lost' | 'void' = 'lost';
-      let payout = 0;
-
-      if (bet.betType === 'system' && updatedSelections.length >= 3) {
-        const systemK = Math.max(2, updatedSelections.length - 1);
-        const combos = buildCombinations(updatedSelections, systemK);
-        const comboStake = bet.stake / Math.max(1, combos.length);
-        let sysPayout = 0;
-        let winningCombos = 0;
-        for (const combo of combos) {
-          if (combo.some((l) => l.result === 'lost')) continue;
-          const comboMult = combo.reduce((acc, l) => acc * (l.result === 'void' ? 1 : l.odds), 1);
-          sysPayout += comboStake * comboMult;
-          winningCombos += 1;
-        }
-        if (winningCombos > 0) {
-          status = 'won';
-          payout = Math.min(
-            effectiveLimits.maxWinAmount,
-            computeVatBreakdown(bet.stake, Math.round(sysPayout)).netPayout,
-          );
-        }
-      } else if (!anyLost) {
-        if (wonCount === 0) {
-          status = 'void';
-          payout = bet.stake;
-        } else {
-          status = 'won';
-          const winBonusPct = bet.betType === 'express' ? getWinBonusPercent(wonCount) : 0;
-          const grossPayout = Math.round(bet.stake * effectiveOdds * (1 + winBonusPct / 100));
-          payout = Math.min(
-            effectiveLimits.maxWinAmount,
-            computeVatBreakdown(bet.stake, grossPayout).netPayout,
-          );
-        }
-      }
+      const { status, payout } = evaluateBetOutcome(
+        bet.betType,
+        bet.stake,
+        updatedSelections,
+        Math.max(effectiveLimits.maxWinAmount, bet.potentialPayout || 0),
+      );
 
       try {
         let settledNow = false;
@@ -1689,7 +1840,37 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
               amount: payout,
               bet: { ...bet, status: 'won', payout, selections: updatedSelections },
             });
+            await sendUserMessage({
+              uid: firebaseUser.uid,
+              title: 'BOOM! Bet Won',
+              body: `Ticket ${bet.id} won! +TSh ${payout.toLocaleString()} credited to your wallet.`,
+              kind: 'bet',
+            });
+          } else if (status === 'void') {
+            await writeTransaction({
+              uid: firebaseUser.uid,
+              type: 'winning',
+              amount: payout,
+              status: 'successful',
+              reference: bet.id,
+              provider: 'vieBet Sportsbook',
+              title: `Void Bet Stake Refund (${bet.betType.toUpperCase()})`,
+              detail: `Ticket ${bet.id} refunded`,
+            });
+            await sendUserMessage({
+              uid: firebaseUser.uid,
+              title: 'Bet Voided & Refunded',
+              body: `Ticket ${bet.id} was voided. TSh ${payout.toLocaleString()} refunded to your wallet.`,
+              kind: 'bet',
+            });
           }
+        } else {
+          await sendUserMessage({
+            uid: firebaseUser.uid,
+            title: 'Bet Settled',
+            body: `Ticket ${bet.id} (${bet.betType.toUpperCase()}, TSh ${bet.stake.toLocaleString()}) settled as lost.`,
+            kind: 'bet',
+          });
         }
 
         await syncPublicTicket({
@@ -1711,7 +1892,269 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     writeTransaction,
     triggerCelebration,
     syncPublicTicket,
+    sendUserMessage,
   ]);
+
+  const reauditSettledBets = useCallback(
+    async (scope: 'mine' | 'all' = 'mine'): Promise<ReauditResultSummary> => {
+      const empty: ReauditResultSummary = { scanned: 0, corrected: 0, totalCredited: 0, items: [] };
+      if (!firebaseUser) return empty;
+      if (scope === 'all' && !isAdmin) throw new Error('Admin access required.');
+      if (reauditInFlightRef.current) return empty;
+      reauditInFlightRef.current = true;
+
+      try {
+        const token = await getAuthToken();
+        if (!token) return empty;
+
+        let targetBets: BetRecord[] = [];
+        if (scope === 'all') {
+          const allSnap = await getDocs(collection(db, 'bets'));
+          targetBets = allSnap.docs
+            .map((d) => d.data() as BetRecord)
+            .filter((b) => b.status === 'lost' || b.status === 'won' || b.status === 'void');
+        } else {
+          targetBets = bets.filter(
+            (b) => b.status === 'lost' || b.status === 'won' || b.status === 'void',
+          );
+        }
+
+        if (targetBets.length === 0) return empty;
+
+        const betLookup = new Map<string, BetRecord>();
+        for (const b of targetBets) betLookup.set(b.id, b);
+
+        const sanitizeSelections = (sels: BetSelectionItem[]): BetSelectionItem[] =>
+          sels.map((s) => {
+            const clean: Record<string, unknown> = {};
+            for (const [k, v] of Object.entries(s)) {
+              if (v !== undefined) clean[k] = v;
+            }
+            return clean as unknown as BetSelectionItem;
+          });
+
+        const allCorrections: {
+          betId: string;
+          oldStatus: 'won' | 'lost' | 'void';
+          newStatus: 'won' | 'lost' | 'void';
+          oldPayout: number;
+          newPayout: number;
+          selections: BetSelectionItem[];
+        }[] = [];
+
+        for (let i = 0; i < targetBets.length; i += 250) {
+          const chunk = targetBets.slice(i, i + 250);
+          const res = await fetch('/api/bets/audit-settled', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({
+              maxWinAmount: effectiveLimits.maxWinAmount,
+              bets: chunk.map((b) => ({
+                id: b.id,
+                betType: b.betType,
+                stake: b.stake,
+                totalOdds: b.totalOdds,
+                potentialPayout: b.potentialPayout,
+                status: b.status,
+                payout: b.payout,
+                selections: b.selections,
+              })),
+            }),
+          });
+          if (!res.ok) continue;
+          const data = (await res.json()) as {
+            corrections?: {
+              betId: string;
+              oldStatus: 'won' | 'lost' | 'void';
+              newStatus: 'won' | 'lost' | 'void';
+              oldPayout: number;
+              newPayout: number;
+              selections: BetSelectionItem[];
+            }[];
+          };
+          if (Array.isArray(data.corrections)) {
+            allCorrections.push(...data.corrections);
+          }
+        }
+
+        const fixedItems: ReauditResultSummary['items'] = [];
+        let totalCredited = 0;
+
+        for (const fix of allCorrections) {
+          const orig = betLookup.get(fix.betId);
+          if (!orig) continue;
+          const targetUid = orig.uid;
+          const cleanSelections = sanitizeSelections(fix.selections);
+
+          let txCredited = 0;
+          let txFinalPayout = Math.round(fix.newPayout);
+          let txOldStatus: string = orig.status;
+          let txOldPayout = Math.round(orig.payout ?? 0);
+          let applied = false;
+
+          try {
+            await runTransaction(db, async (tx) => {
+              const betRef = doc(db, 'bets', fix.betId);
+              const privRef = doc(db, 'users', targetUid, 'private', 'info');
+              const [betSnap, privSnap] = await Promise.all([tx.get(betRef), tx.get(privRef)]);
+              if (!betSnap.exists()) return;
+              const liveBet = betSnap.data() as BetRecord;
+              if (liveBet.status === 'pending' || liveBet.status === 'cashed_out') return;
+
+              const livePayout = Math.max(0, Math.round(liveBet.payout ?? 0));
+              const finalPayout = Math.max(livePayout, Math.round(fix.newPayout));
+              const credited = Math.max(0, finalPayout - livePayout);
+
+              txOldStatus = liveBet.status;
+              txOldPayout = livePayout;
+              txFinalPayout = finalPayout;
+              txCredited = credited;
+
+              const legsChanged =
+                JSON.stringify(liveBet.selections) !== JSON.stringify(cleanSelections);
+              if (liveBet.status === fix.newStatus && credited === 0 && !legsChanged) {
+                return;
+              }
+
+              tx.update(betRef, {
+                status: fix.newStatus,
+                payout: finalPayout,
+                selections: cleanSelections,
+                previousStatus: liveBet.status,
+                previousPayout: livePayout,
+                reauditedAt: serverTimestamp(),
+                settledAt: liveBet.settledAt ?? serverTimestamp(),
+              });
+
+              if (credited > 0 && privSnap.exists()) {
+                const cur = privSnap.data() as UserPrivateInfo;
+                if (targetUid === firebaseUser.uid) {
+                  const unified =
+                    (cur.cashBalance ?? 0) + (cur.bonusBalance ?? 0) + (cur.giftBalance ?? 0);
+                  tx.update(privRef, {
+                    cashBalance: unified + credited,
+                    bonusBalance: 0,
+                    giftBalance: 0,
+                    totalWon: (cur.totalWon ?? 0) + (fix.newStatus === 'won' ? credited : 0),
+                    updatedAt: serverTimestamp(),
+                  });
+                } else {
+                  tx.update(privRef, {
+                    cashBalance: (cur.cashBalance ?? 0) + credited,
+                    totalWon: (cur.totalWon ?? 0) + (fix.newStatus === 'won' ? credited : 0),
+                    updatedAt: serverTimestamp(),
+                  });
+                }
+              }
+
+              applied = true;
+            });
+          } catch (err) {
+            handleFirestoreError(err, OperationType.UPDATE, `bets/${fix.betId}`);
+          }
+
+          if (!applied) continue;
+
+          totalCredited += txCredited;
+          fixedItems.push({
+            betId: fix.betId,
+            uid: targetUid,
+            oldStatus: txOldStatus,
+            newStatus: fix.newStatus,
+            oldPayout: txOldPayout,
+            newPayout: txFinalPayout,
+            credited: txCredited,
+          });
+
+          if (txCredited > 0) {
+            await writeTransaction({
+              uid: targetUid,
+              type: 'winning',
+              amount: txCredited,
+              status: 'successful',
+              reference: `${fix.betId}_adj`,
+              provider: 'vieBet Sportsbook',
+              title: 'Bet Re-Settlement Credit',
+              detail: `Ticket ${fix.betId} updated (${txOldStatus.toUpperCase()} -> ${fix.newStatus.toUpperCase()})`,
+            });
+
+            const notifId = makeId('ntf');
+            await setDoc(doc(db, 'notifications', notifId), {
+              id: notifId,
+              uid: targetUid,
+              title: 'Bet Corrected & Credited',
+              body: `Ticket ${fix.betId} was re-audited and credited +TSh ${txCredited.toLocaleString()} to your wallet.`,
+              kind: 'bet',
+              read: false,
+              createdAt: serverTimestamp(),
+            }).catch(() => undefined);
+
+            if (targetUid === firebaseUser.uid) {
+              triggerCelebration({
+                kind: 'bet_won',
+                title: 'Bet Corrected & Credited!',
+                subtitle: `Ticket ${fix.betId} re-settled · +TSh ${txCredited.toLocaleString()} credited`,
+                amount: txCredited,
+                bet: {
+                  ...orig,
+                  status: fix.newStatus,
+                  payout: txFinalPayout,
+                  selections: cleanSelections,
+                },
+              });
+            }
+          }
+
+          await syncPublicTicket(
+            {
+              ...orig,
+              status: fix.newStatus,
+              payout: txFinalPayout,
+              selections: cleanSelections,
+            },
+            true,
+          );
+        }
+
+        return {
+          scanned: targetBets.length,
+          corrected: fixedItems.length,
+          totalCredited,
+          items: fixedItems,
+        };
+      } finally {
+        reauditInFlightRef.current = false;
+      }
+    },
+    [
+      firebaseUser,
+      isAdmin,
+      bets,
+      effectiveLimits.maxWinAmount,
+      getAuthToken,
+      writeTransaction,
+      triggerCelebration,
+      syncPublicTicket,
+    ],
+  );
+
+  // Automatic background re-audit for every signed-in user's settled bets
+  useEffect(() => {
+    if (!authReady || !firebaseUser || !privateInfo || bets.length === 0) return;
+    const uncheckedSettled = bets.filter(
+      (b) =>
+        (b.status === 'lost' || b.status === 'won' || b.status === 'void') &&
+        !autoAuditedIdsRef.current.has(b.id),
+    );
+    if (uncheckedSettled.length === 0) return;
+    for (const b of uncheckedSettled) {
+      autoAuditedIdsRef.current.add(b.id);
+    }
+    void reauditSettledBets('mine').catch(() => undefined);
+  }, [authReady, firebaseUser, privateInfo, bets, reauditSettledBets]);
 
   const cashOutBet = useCallback(
     async ({
@@ -1847,6 +2290,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         amount: approvedPayout,
       });
 
+      await sendUserMessage({
+        uid: firebaseUser.uid,
+        title: fullCashout ? 'Full Cash Out Settled' : 'Partial Cash Out Settled',
+        body: `Ticket ${bet.id} cashed out +TSh ${approvedPayout.toLocaleString()} to your wallet.${fullCashout ? '' : ` Remaining stake: TSh ${newRemainingStake.toLocaleString()}.`}`,
+        kind: 'bet',
+      });
+
       return {
         approvedPayout,
         fullCashout,
@@ -1854,7 +2304,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         newPotentialPayout,
       };
     },
-    [firebaseUser, privateInfo, getAuthToken, writeTransaction, triggerCelebration],
+    [firebaseUser, privateInfo, getAuthToken, writeTransaction, triggerCelebration, sendUserMessage],
   );
 
   const placeCrashBet = useCallback(
@@ -1921,33 +2371,50 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             provider: 'Aviator Crash',
             title: `Aviator Cash Out (${multiplier.toFixed(2)}x)`,
           });
+          await sendUserMessage({
+            uid: firebaseUser.uid,
+            title: `Aviator Won (${multiplier.toFixed(2)}x)`,
+            body: `Cashed out +TSh ${cappedPayout.toLocaleString()} on Aviator Crash.`,
+            kind: 'casino',
+          });
         }
       } catch (err) {
         handleFirestoreError(err, OperationType.UPDATE, `crash_bets/${betId}`);
       }
     },
-    [creditWallet, effectiveLimits.maxWinAmount, firebaseUser, writeTransaction],
+    [creditWallet, effectiveLimits.maxWinAmount, firebaseUser, writeTransaction, sendUserMessage],
   );
 
-  const markCrashBetLost = useCallback(async (betId: string, crashPoint: number) => {
-    try {
-      await updateDoc(doc(db, 'crash_bets', betId), {
-        status: 'crashed',
-        crashPoint,
-        payout: 0,
-        settledAt: serverTimestamp(),
-      });
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `crash_bets/${betId}`);
-    }
-  }, []);
+  const markCrashBetLost = useCallback(
+    async (betId: string, crashPoint: number) => {
+      try {
+        await updateDoc(doc(db, 'crash_bets', betId), {
+          status: 'crashed',
+          crashPoint,
+          payout: 0,
+          settledAt: serverTimestamp(),
+        });
+        if (firebaseUser) {
+          await sendUserMessage({
+            uid: firebaseUser.uid,
+            title: 'Aviator Round Crashed',
+            body: `Round crashed at ${crashPoint.toFixed(2)}x before cashout.`,
+            kind: 'casino',
+          });
+        }
+      } catch (err) {
+        handleFirestoreError(err, OperationType.UPDATE, `crash_bets/${betId}`);
+      }
+    },
+    [firebaseUser, sendUserMessage],
+  );
 
   const playCoinFlip = useCallback(
     async ({ choice, stake }: { choice: 'heads' | 'tails'; stake: number }) => {
       if (!firebaseUser || !privateInfo) throw new Error('Sign in to play Heads & Tails.');
       const cleanStake = Math.round(stake);
-      if (cleanStake < 100 || cleanStake > MAX_DEPOSIT) {
-        throw new Error('Stake must be between TSh 100 and TSh 2,000,000.');
+      if (cleanStake < 100 || cleanStake > effectiveLimits.maxBetAmount) {
+        throw new Error(`Dau lazima liwe kati ya TSh 100 na TSh ${effectiveLimits.maxBetAmount.toLocaleString()}.`);
       }
       await deductWallet(cleanStake);
 
@@ -2004,25 +2471,40 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             provider: 'Heads & Tails',
             title: 'Casino Win Credited',
           });
+          await sendUserMessage({
+            uid: firebaseUser.uid,
+            title: 'Heads & Tails Win',
+            body: `Coin landed ${result.outcome.toUpperCase()}! +TSh ${cappedPayout.toLocaleString()} credited to your wallet.`,
+            kind: 'casino',
+          });
         }
       } catch (err) {
         handleFirestoreError(err, OperationType.CREATE, `coin_flips/${betId}`);
       }
       return record;
     },
-    [firebaseUser, privateInfo, effectiveLimits.maxWinAmount, deductWallet, creditWallet, writeTransaction],
+    [
+      firebaseUser,
+      privateInfo,
+      effectiveLimits.maxBetAmount,
+      effectiveLimits.maxWinAmount,
+      deductWallet,
+      creditWallet,
+      writeTransaction,
+      sendUserMessage,
+    ],
   );
 
   const deductCasinoStake = useCallback(
     async (stake: number) => {
       if (!firebaseUser || !privateInfo) throw new Error('Sign in to play Casino.');
       const cleanStake = Math.round(stake);
-      if (cleanStake < 100 || cleanStake > MAX_DEPOSIT) {
-        throw new Error('Stake must be between TSh 100 and TSh 2,000,000.');
+      if (cleanStake < 100 || cleanStake > effectiveLimits.maxBetAmount) {
+        throw new Error(`Dau lazima liwe kati ya TSh 100 na TSh ${effectiveLimits.maxBetAmount.toLocaleString()}.`);
       }
       await deductWallet(cleanStake);
     },
-    [firebaseUser, privateInfo, deductWallet],
+    [firebaseUser, privateInfo, effectiveLimits.maxBetAmount, deductWallet],
   );
 
   const creditCasinoPayout = useCallback(
@@ -2039,24 +2521,61 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         provider: 'vieBet Casino',
         title: 'Casino Win Credited',
       });
+      await sendUserMessage({
+        uid: firebaseUser.uid,
+        title: 'Casino Win Credited',
+        body: `+TSh ${clean.toLocaleString()} credited from VieBet Casino.`,
+        kind: 'casino',
+      });
     },
-    [firebaseUser, privateInfo, effectiveLimits.maxWinAmount, creditWallet, writeTransaction],
+    [firebaseUser, privateInfo, effectiveLimits.maxWinAmount, creditWallet, writeTransaction, sendUserMessage],
   );
 
   const enterJackpot = useCallback(
     async ({ jackpot, picks }: { jackpot: JackpotPool; picks: Record<string, '1' | 'X' | '2'> }) => {
       if (!firebaseUser || !account || !privateInfo) throw new Error('Sign in to enter Jackpots.');
+      if (jackpot.status !== 'open') {
+        throw new Error('This jackpot pool is already settled.');
+      }
       if (Object.keys(picks).length !== jackpot.matchIds.length) {
         throw new Error('Pick 1, X, or 2 for every jackpot match.');
       }
       await deductWallet(jackpot.entryFee);
       const entryId = makeId('jpent');
+      const poolDelta = Math.round(jackpot.entryFee * 0.75);
+      const jpRef = doc(db, 'jackpots', jackpot.id);
+
       try {
+        const existingJpSnap = await getDoc(jpRef);
+        if (!existingJpSnap.exists()) {
+          const seedPayload: Record<string, unknown> = {
+            id: jackpot.id,
+            title: jackpot.title.slice(0, 100),
+            entryFee: Math.max(500, Math.round(jackpot.entryFee)),
+            pool: Math.max(1000, Math.round(jackpot.pool + poolDelta)),
+            status: 'open',
+            matchIds: jackpot.matchIds,
+            matchLabels: jackpot.matchLabels,
+            isPublic: true,
+            createdAt: serverTimestamp(),
+          };
+          if (jackpot.dayStr) seedPayload.dayStr = jackpot.dayStr;
+          if (typeof jackpot.sequence === 'number') seedPayload.sequence = jackpot.sequence;
+          if (typeof jackpot.autoCreated === 'boolean') seedPayload.autoCreated = jackpot.autoCreated;
+          if (typeof jackpot.endsAt === 'number') seedPayload.endsAt = jackpot.endsAt;
+          await setDoc(jpRef, seedPayload);
+        } else {
+          const curPool = Number((existingJpSnap.data() as JackpotPool).pool || jackpot.pool);
+          await updateDoc(jpRef, {
+            pool: curPool + poolDelta,
+          });
+        }
+
         await setDoc(doc(db, 'jackpot_entries', entryId), {
           id: entryId,
           jackpotId: jackpot.id,
           uid: firebaseUser.uid,
-          displayName: account.displayName,
+          displayName: account.displayName.slice(0, 64),
           picks,
           entryFee: jackpot.entryFee,
           correct: 0,
@@ -2064,15 +2583,150 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           status: 'pending',
           createdAt: serverTimestamp(),
         });
-        await updateDoc(doc(db, 'jackpots', jackpot.id), {
-          pool: jackpot.pool + Math.round(jackpot.entryFee * 0.75),
-        });
       } catch (err) {
+        await creditWallet(jackpot.entryFee, false).catch(() => undefined);
         handleFirestoreError(err, OperationType.CREATE, `jackpot_entries/${entryId}`);
       }
+
+      if (jackpot.autoCreated) {
+        void fetch('/api/jackpots/add-pool', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ jackpotId: jackpot.id, addAmount: poolDelta }),
+        }).catch(() => undefined);
+      }
+
+      await sendUserMessage({
+        uid: firebaseUser.uid,
+        title: `Jackpot Ticket Placed`,
+        body: `Entered "${jackpot.title}" (${jackpot.matchIds.length} picks) for TSh ${jackpot.entryFee.toLocaleString()}.`,
+        kind: 'jackpot',
+      });
     },
-    [firebaseUser, account, privateInfo, deductWallet],
+    [firebaseUser, account, privateInfo, deductWallet, creditWallet, sendUserMessage],
   );
+
+  // Auto-settle pending Jackpot entries once daily/custom jackpots reach settled status with official results
+  useEffect(() => {
+    if (!authReady || !firebaseUser || !privateInfo || jackpots.length === 0) return;
+
+    // If Admin is signed in and a daily server jackpot settled while its Firestore mirror is still open, sync it
+    if (isAdmin) {
+      for (const fsJp of firestoreJackpots) {
+        if (fsJp.status === 'open') {
+          const serverMatch = dailyServerJackpots.find(
+            (s) => s.id === fsJp.id && s.status === 'settled' && s.results,
+          );
+          if (serverMatch?.results) {
+            void updateDoc(doc(db, 'jackpots', fsJp.id), {
+              status: 'settled',
+              results: serverMatch.results,
+            }).catch(() => undefined);
+          }
+        }
+      }
+    }
+
+    const pendingEntries = jackpotEntries.filter((e) => e.status === 'pending');
+    if (pendingEntries.length === 0) return;
+
+    for (const entry of pendingEntries) {
+      if (settlingJackpotEntriesRef.current.has(entry.id)) continue;
+      const jp = jackpots.find((j) => j.id === entry.jackpotId);
+      if (!jp || jp.status !== 'settled' || !jp.results) continue;
+
+      settlingJackpotEntriesRef.current.add(entry.id);
+      const totalLegs = jp.matchIds.length;
+      const correctCount = jp.matchIds.reduce((sum, mId) => {
+        return entry.picks[mId] && jp.results?.[mId] && entry.picks[mId] === jp.results[mId]
+          ? sum + 1
+          : sum;
+      }, 0);
+
+      let payout = 0;
+      if (totalLegs > 0 && correctCount === totalLegs) {
+        payout = Math.min(
+          effectiveLimits.maxWinAmount,
+          Math.max(entry.entryFee * 20, Math.round(jp.pool)),
+        );
+      } else if (totalLegs >= 6 && correctCount === totalLegs - 1) {
+        payout = Math.min(
+          effectiveLimits.maxWinAmount,
+          Math.max(entry.entryFee * 10, Math.round(jp.pool * 0.05)),
+        );
+      } else if (totalLegs >= 8 && correctCount === totalLegs - 2) {
+        payout = Math.min(effectiveLimits.maxWinAmount, Math.round(entry.entryFee * 2));
+      }
+
+      void (async () => {
+        try {
+          let settledNow = false;
+          await runTransaction(db, async (tx) => {
+            const entRef = doc(db, 'jackpot_entries', entry.id);
+            const snap = await tx.get(entRef);
+            if (!snap.exists() || (snap.data() as JackpotEntryRecord).status !== 'pending') return;
+            tx.update(entRef, {
+              correct: correctCount,
+              payout,
+              status: 'settled',
+            });
+            settledNow = true;
+          });
+
+          if (!settledNow) return;
+
+          if (payout > 0) {
+            await creditWallet(payout, true);
+            await writeTransaction({
+              uid: firebaseUser.uid,
+              type: 'winning',
+              amount: payout,
+              status: 'successful',
+              reference: entry.id,
+              provider: 'vieBet Jackpots',
+              title: `Jackpot Prize (${correctCount}/${totalLegs})`,
+              detail: jp.title,
+            });
+            triggerCelebration({
+              kind: 'bet_won',
+              title: 'JACKPOT WINNER!',
+              subtitle: `${jp.title} · ${correctCount}/${totalLegs} predictions right!`,
+              amount: payout,
+            });
+            await sendUserMessage({
+              uid: firebaseUser.uid,
+              title: `Jackpot Won (${correctCount}/${totalLegs})!`,
+              body: `Congratulations! Your ticket in "${jp.title}" scored ${correctCount}/${totalLegs} and won +TSh ${payout.toLocaleString()}.`,
+              kind: 'jackpot',
+            });
+          } else {
+            await sendUserMessage({
+              uid: firebaseUser.uid,
+              title: `Jackpot Settled (${correctCount}/${totalLegs})`,
+              body: `"${jp.title}" finished. Your ticket scored ${correctCount} of ${totalLegs} predictions.`,
+              kind: 'jackpot',
+            });
+          }
+        } catch {
+          settlingJackpotEntriesRef.current.delete(entry.id);
+        }
+      })();
+    }
+  }, [
+    authReady,
+    firebaseUser,
+    privateInfo,
+    isAdmin,
+    jackpots,
+    firestoreJackpots,
+    dailyServerJackpots,
+    jackpotEntries,
+    effectiveLimits.maxWinAmount,
+    creditWallet,
+    writeTransaction,
+    triggerCelebration,
+    sendUserMessage,
+  ]);
 
   const claimReferralRewards = useCallback(async () => {
     if (!firebaseUser || !privateInfo) return 0;
@@ -2125,9 +2779,20 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         subtitle: 'Credited to your wallet balance',
         amount: total,
       });
+
+      await sendUserMessage({
+        uid: firebaseUser.uid,
+        title: 'Referral Bonus Credited',
+        body: `Claimed +TSh ${total.toLocaleString()} referral reward from ${claimable.length} invited friend${claimable.length > 1 ? 's' : ''}.`,
+        kind: 'referral',
+      });
     }
     return total;
-  }, [firebaseUser, privateInfo, referrals, writeTransaction, triggerCelebration]);
+  }, [firebaseUser, privateInfo, referrals, writeTransaction, triggerCelebration, sendUserMessage]);
+
+  const markNotificationRead = useCallback(async (notifId: string) => {
+    await updateDoc(doc(db, 'notifications', notifId), { read: true }).catch(() => undefined);
+  }, []);
 
   const markAllNotificationsRead = useCallback(async () => {
     const unread = notifications.filter((n) => !n.read);
@@ -2156,8 +2821,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         phone: cleanPhone,
         updatedAt: serverTimestamp(),
       });
+
+      await sendUserMessage({
+        uid: firebaseUser.uid,
+        title: 'Profile Updated',
+        body: `Your personal profile details were updated (${cleanName} · ${cleanPhone}).`,
+        kind: 'account',
+      });
     },
-    [firebaseUser, account, privateInfo],
+    [firebaseUser, account, privateInfo, sendUserMessage],
   );
 
   const updatePreferences = useCallback(
@@ -2353,6 +3025,229 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     [firebaseUser, isAdmin],
   );
 
+  const fetchUserBetsForAdmin = useCallback(
+    async (targetUid: string): Promise<BetRecord[]> => {
+      if (!firebaseUser || !isAdmin) throw new Error('Admin access required.');
+      const snap = await getDocs(query(collection(db, 'bets'), where('uid', '==', targetUid)));
+      const list = snap.docs.map((d) => d.data() as BetRecord);
+      list.sort((a, b) => String(b.id).localeCompare(String(a.id)));
+      return list;
+    },
+    [firebaseUser, isAdmin],
+  );
+
+  const adjustUserBalance = useCallback(
+    async ({
+      targetUid,
+      targetName,
+      delta,
+      reason,
+    }: {
+      targetUid: string;
+      targetName: string;
+      delta: number;
+      reason: string;
+    }): Promise<number> => {
+      if (!firebaseUser || !isAdmin) throw new Error('Admin access required.');
+      const cleanDelta = Math.round(delta);
+      const cleanReason = reason.trim().slice(0, VALIDATION_LIMITS.noteMax);
+      if (!cleanDelta || cleanDelta === 0) throw new Error('Adjustment amount must be non-zero.');
+      if (cleanReason.length < 3) throw new Error('Provide a clear reason (at least 3 characters).');
+
+      let nextCash = 0;
+      const privRef = doc(db, 'users', targetUid, 'private', 'info');
+      await runTransaction(db, async (tx) => {
+        const snap = await tx.get(privRef);
+        if (!snap.exists()) throw new Error('Target user wallet not found.');
+        const cur = snap.data() as UserPrivateInfo;
+        const currentCash = Math.round(cur.cashBalance ?? 0);
+        nextCash = currentCash + cleanDelta;
+        if (nextCash < 0) {
+          throw new Error(
+            `Cannot deduct TSh ${Math.abs(cleanDelta).toLocaleString()} — user cash balance is only TSh ${currentCash.toLocaleString()}.`,
+          );
+        }
+        tx.update(privRef, {
+          cashBalance: nextCash,
+          updatedAt: serverTimestamp(),
+        });
+      });
+
+      const refId = makeId('adj');
+      await writeTransaction({
+        uid: targetUid,
+        type: 'adjustment',
+        amount: Math.abs(cleanDelta),
+        status: 'successful',
+        reference: refId,
+        provider: 'vieBet Admin',
+        title: cleanDelta > 0 ? 'Admin Balance Credit (+)' : 'Admin Balance Deduction (-)',
+        detail: `${cleanDelta > 0 ? '+' : '-'}TSh ${Math.abs(cleanDelta).toLocaleString()} · ${cleanReason}`,
+      });
+
+      await sendUserMessage({
+        uid: targetUid,
+        title: cleanDelta > 0 ? 'Wallet Credited by Admin' : 'Wallet Adjusted by Admin',
+        body: `${targetName}: ${cleanDelta > 0 ? '+' : '-'}TSh ${Math.abs(cleanDelta).toLocaleString()}. Reason: ${cleanReason}. New wallet balance: TSh ${nextCash.toLocaleString()}.`,
+        kind: 'account',
+      });
+
+      return nextCash;
+    },
+    [firebaseUser, isAdmin, writeTransaction, sendUserMessage],
+  );
+
+  const setUserVerified = useCallback(
+    async ({ targetUid, verified }: { targetUid: string; verified: boolean }) => {
+      if (!firebaseUser || !isAdmin) throw new Error('Admin access required.');
+      await updateDoc(doc(db, 'users', targetUid), {
+        verified,
+        updatedAt: serverTimestamp(),
+      });
+      await sendUserMessage({
+        uid: targetUid,
+        title: verified ? 'Account Verified' : 'Verification Removed',
+        body: verified
+          ? 'Congratulations! Your VieBet account now holds an official Verified badge.'
+          : 'Your account verification badge was removed by an administrator.',
+        kind: 'account',
+      });
+    },
+    [firebaseUser, isAdmin, sendUserMessage],
+  );
+
+  const setUserAdminPower = useCallback(
+    async ({
+      targetUid,
+      targetEmail,
+      targetName,
+      targetPhone,
+      grant,
+    }: {
+      targetUid: string;
+      targetEmail?: string;
+      targetName?: string;
+      targetPhone?: string;
+      grant: boolean;
+    }) => {
+      if (!firebaseUser || !isAdmin) throw new Error('Admin access required.');
+      if (targetUid === firebaseUser.uid) {
+        throw new Error('You cannot change your own Admin status.');
+      }
+      if (targetEmail && targetEmail.toLowerCase() === ADMIN_EMAIL.toLowerCase()) {
+        throw new Error('Primary system Admin cannot be modified.');
+      }
+
+      if (grant) {
+        const cleanPhone =
+          targetPhone && VALIDATION_LIMITS.phonePattern.test(targetPhone.trim())
+            ? targetPhone.trim().slice(0, 24)
+            : '+255700000000';
+        const adminPayload: Record<string, unknown> = {
+          uid: targetUid,
+          whatsapp: cleanPhone,
+          grantedBy: firebaseUser.uid,
+          createdAt: serverTimestamp(),
+        };
+        if (targetEmail?.trim()) adminPayload.email = targetEmail.trim().slice(0, 120);
+        if (targetName?.trim()) adminPayload.displayName = targetName.trim().slice(0, 64);
+
+        await setDoc(doc(db, 'admins', targetUid), adminPayload);
+        await updateDoc(doc(db, 'users', targetUid), {
+          role: 'admin',
+          verified: true,
+          updatedAt: serverTimestamp(),
+        });
+        await sendUserMessage({
+          uid: targetUid,
+          title: 'Admin Access Granted',
+          body: 'You have been granted VieBet Admin Console access and Verified status.',
+          kind: 'account',
+        });
+      } else {
+        await deleteDoc(doc(db, 'admins', targetUid));
+        await updateDoc(doc(db, 'users', targetUid), {
+          role: 'user',
+          updatedAt: serverTimestamp(),
+        });
+        await sendUserMessage({
+          uid: targetUid,
+          title: 'Admin Access Revoked',
+          body: 'Your VieBet Admin Console access has been revoked.',
+          kind: 'account',
+        });
+      }
+
+      const token = await getAuthToken();
+      if (token) {
+        void fetch('/api/admin/roles/invalidate', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}` },
+        }).catch(() => undefined);
+      }
+    },
+    [firebaseUser, isAdmin, getAuthToken, sendUserMessage],
+  );
+
+  const sendAdminAnnouncement = useCallback(
+    async ({
+      targetUid = 'all',
+      title,
+      message,
+    }: {
+      targetUid?: string | 'all';
+      title: string;
+      message: string;
+    }): Promise<number> => {
+      if (!firebaseUser || !isAdmin) throw new Error('Admin access required.');
+      const cleanTitle = title.trim().slice(0, 100);
+      const cleanBody = message.trim().slice(0, 400);
+      if (cleanTitle.length < 2 || cleanBody.length < 2) {
+        throw new Error('Enter both an announcement title and message.');
+      }
+
+      if (targetUid !== 'all') {
+        await sendUserMessage({
+          uid: targetUid,
+          title: cleanTitle,
+          body: cleanBody,
+          kind: 'announcement',
+        });
+        return 1;
+      }
+
+      const usersSnap = await getDocs(collection(db, 'users'));
+      let count = 0;
+      let batch = writeBatch(db);
+      let inBatch = 0;
+
+      for (const uDoc of usersSnap.docs) {
+        const notifId = makeId('ntf');
+        batch.set(doc(db, 'notifications', notifId), {
+          id: notifId,
+          uid: uDoc.id,
+          title: cleanTitle,
+          body: cleanBody,
+          kind: 'announcement',
+          read: false,
+          createdAt: serverTimestamp(),
+        });
+        count += 1;
+        inBatch += 1;
+        if (inBatch >= 400) {
+          await batch.commit();
+          batch = writeBatch(db);
+          inBatch = 0;
+        }
+      }
+      if (inBatch > 0) {
+        await batch.commit();
+      }
+      return count;
+    },
+    [firebaseUser, isAdmin, sendUserMessage],
+  );
+
   const createJackpotPool = useCallback(
     async (
       title: string,
@@ -2425,6 +3320,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         updatePaymentSettings,
         placeSportsBet,
         settlePendingBets,
+        reauditSettledBets,
         cashOutBet,
         placeCrashBet,
         cashoutCrashBet,
@@ -2434,6 +3330,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         creditCasinoPayout,
         enterJackpot,
         claimReferralRewards,
+        markNotificationRead,
         markAllNotificationsRead,
         updateProfileInfo,
         updatePreferences,
@@ -2441,6 +3338,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         seedInitialJackpots,
         sendGiftToUser,
         sendGiftToAllUsers,
+        fetchUserBetsForAdmin,
+        adjustUserBalance,
+        setUserVerified,
+        setUserAdminPower,
+        sendAdminAnnouncement,
         createJackpotPool,
         settleJackpotPool,
       }}

@@ -20,11 +20,14 @@ const firebaseConfig = {
 import { getCatalog, getRoundPairings, toSimSide, type SeedLeague, type SeedParticipant } from './src/lib/catalog';
 import {
   buildMarketsForMatch,
+  parseScoreString,
   pickQuickMarkets,
   settleMarketSelection,
+  settleSelectionFromScore,
   type LiveOddsContext,
   type MarketGroup,
 } from './src/lib/markets';
+import { evaluateBetOutcome } from './src/lib/codes';
 import { ENGINE_VERSION, resultHash, sha256, simulate, verifyCommitment } from './src/lib/sim/index';
 import type { SimInput, SimResult, SportKey, Winner } from './src/lib/sim/types';
 
@@ -52,6 +55,8 @@ const PAYMENT_STORE_PATH = path.resolve(process.cwd(), '.viebet_payments.json');
 const TICKET_STORE_PATH = path.resolve(process.cwd(), '.viebet_tickets.json');
 const PAYMENT_SETTINGS_PATH = path.resolve(process.cwd(), '.viebet_payment_settings.json');
 const BLACK_SYSTEM_STORE_PATH = path.resolve(process.cwd(), '.viebet_black_system.json');
+const MATCH_OUTCOMES_PATH = path.resolve(process.cwd(), '.viebet_match_outcomes.json');
+const JACKPOTS_STORE_PATH = path.resolve(process.cwd(), '.viebet_jackpots.json');
 
 // Real-world standard match kickoff slots (EAT UTC+3) — strictly clean :00, :30, :45 minutes
 const WORLD_SLOTS_FOOTBALL: readonly [number, number][] = [
@@ -175,6 +180,182 @@ const lastTeamEndMs = new Map<string, number>();
 const simCache = new Map<string, SimResult>();
 const marketsCache = new Map<string, MarketGroup[]>();
 
+interface PersistedMatchOutcome {
+  matchId: string;
+  leagueId: string;
+  sport: SportKey;
+  dateStr: string;
+  dayIndex: number;
+  slotIndex: number;
+  kickoffAt: number;
+  endsAt: number;
+  homeScore: number;
+  awayScore: number;
+  winner: Winner;
+  seed: string;
+  simInput: SimInput;
+}
+
+const persistedOutcomes = new Map<string, PersistedMatchOutcome>();
+try {
+  if (fs.existsSync(MATCH_OUTCOMES_PATH)) {
+    const saved = JSON.parse(fs.readFileSync(MATCH_OUTCOMES_PATH, 'utf8')) as PersistedMatchOutcome[];
+    if (Array.isArray(saved)) {
+      for (const item of saved) {
+        if (item?.matchId && item.seed && item.simInput) {
+          persistedOutcomes.set(item.matchId, item);
+        }
+      }
+    }
+  }
+} catch {
+  // ignore corrupt outcome store
+}
+
+let outcomesPersistTimer: ReturnType<typeof setTimeout> | null = null;
+function schedulePersistOutcomes() {
+  if (outcomesPersistTimer) return;
+  outcomesPersistTimer = setTimeout(() => {
+    outcomesPersistTimer = null;
+    try {
+      const list = [...persistedOutcomes.values()].slice(-6000);
+      fs.writeFileSync(MATCH_OUTCOMES_PATH, JSON.stringify(list));
+    } catch {
+      // non-fatal
+    }
+  }, 1500);
+}
+
+function recordPersistedOutcome(m: InternalMatch) {
+  if (!m.simulated) return;
+  if (persistedOutcomes.has(m.matchId)) return;
+  if (persistedOutcomes.size >= 6500) {
+    const oldest = persistedOutcomes.keys().next().value;
+    if (oldest) persistedOutcomes.delete(oldest);
+  }
+  persistedOutcomes.set(m.matchId, {
+    matchId: m.matchId,
+    leagueId: m.leagueId,
+    sport: m.sport,
+    dateStr: m.dateStr,
+    dayIndex: m.dayIndex,
+    slotIndex: m.slotIndex,
+    kickoffAt: m.kickoffAt,
+    endsAt: m.endsAt,
+    homeScore: m.homeScore,
+    awayScore: m.awayScore,
+    winner: m.winner,
+    seed: m.seed,
+    simInput: m.simInput,
+  });
+  schedulePersistOutcomes();
+}
+
+function resolveOrReconstructMatch(matchId: string): {
+  simResult: SimResult;
+  homeScore: number;
+  awayScore: number;
+  endsAt: number;
+  sport: SportKey;
+} | null {
+  const active = allMatches.get(matchId);
+  if (active) {
+    ensureMatchSimulated(active);
+    const full = getFullSimResult(active);
+    return {
+      simResult: full,
+      homeScore: active.homeScore,
+      awayScore: active.awayScore,
+      endsAt: active.endsAt,
+      sport: active.sport,
+    };
+  }
+
+  const persisted = persistedOutcomes.get(matchId);
+  if (persisted) {
+    let cached = simCache.get(matchId);
+    if (!cached) {
+      cached = simulate(persisted.simInput, persisted.seed);
+      if (simCache.size >= 450) {
+        const oldest = simCache.keys().next().value;
+        if (oldest) simCache.delete(oldest);
+      }
+      simCache.set(matchId, cached);
+    }
+    return {
+      simResult: cached,
+      homeScore: cached.home,
+      awayScore: cached.away,
+      endsAt: persisted.endsAt,
+      sport: persisted.sport,
+    };
+  }
+
+  // Deterministic schedule reconstruction for pruned historical matches:
+  // matchId format: `${league.id}_${YYYY-MM-DD}_s${slotIndex}_p${pairIdx}`
+  const parsed = matchId.match(/^(.+)_(\d{4})-(\d{2})-(\d{2})_s(\d+)_p(\d+)$/);
+  if (!parsed) return null;
+  const [, leagueId, yyyy, mm, dd, slotStr, pairStr] = parsed;
+  const leagueIdx = catalog.findIndex((l) => l.id === leagueId);
+  if (leagueIdx < 0) return null;
+  const league = catalog[leagueIdx];
+
+  const utcMidnight = Date.UTC(Number(yyyy), Number(mm) - 1, Number(dd), 0, 0, 0);
+  if (!Number.isFinite(utcMidnight)) return null;
+  const dayIndex = Math.round((utcMidnight - EPOCH_BASE_MS) / DAY_MS);
+  const totalRoundsInSeason = Math.max(2, (league.teams.length - 1) * 2);
+  const round = (Math.abs(dayIndex + leagueIdx) % totalRoundsInSeason) + 1;
+  const pairings = getRoundPairings(league.teams, round);
+  const pairIdx = Number(pairStr);
+  const pair = pairings[pairIdx];
+  if (!pair) return null;
+  const [home, away] = pair;
+
+  const seed = createHash('sha256')
+    .update(`${PERMANENT_SIM_SALT}:${matchId}:${home.id}:${away.id}`)
+    .digest('hex');
+  const simInput: SimInput = {
+    sport: league.sport,
+    knockout: league.knockout,
+    secondsPerMinute: league.secondsPerMinute,
+    config: league.config,
+    home: toSimSide(home),
+    away: toSimSide(away),
+  };
+
+  const full = simulate(simInput, seed);
+  const worldSlots = getWorldScheduleSlots(league.sport);
+  const slotIdx = Number(slotStr) % worldSlots.length;
+  const [hh, min] = worldSlots[slotIdx];
+  const kickoffAt = getDayStartUtcMs(dayIndex) + (hh * 60 + min) * 60_000;
+  const endsAt = kickoffAt + Math.max(60_000, Math.round(full.duration * 1000));
+
+  persistedOutcomes.set(matchId, {
+    matchId,
+    leagueId: league.id,
+    sport: league.sport,
+    dateStr: `${yyyy}-${mm}-${dd}`,
+    dayIndex,
+    slotIndex: slotIdx,
+    kickoffAt,
+    endsAt,
+    homeScore: full.home,
+    awayScore: full.away,
+    winner: full.winner,
+    seed,
+    simInput,
+  });
+  schedulePersistOutcomes();
+
+  return {
+    simResult: full,
+    homeScore: full.home,
+    awayScore: full.away,
+    endsAt,
+    sport: league.sport,
+  };
+}
+
 function getEatDayIndex(utcMs: number): number {
   return Math.floor((utcMs + TZ_OFFSET_MS - EPOCH_BASE_MS) / DAY_MS);
 }
@@ -270,6 +451,9 @@ function ensureMatchSimulated(m: InternalMatch): InternalMatch {
     if (oldest) simCache.delete(oldest);
   }
   simCache.set(m.matchId, full);
+  if (m.endsAt <= Date.now() + 2 * 3600_000) {
+    recordPersistedOutcome(m);
+  }
   return m;
 }
 
@@ -309,19 +493,71 @@ function getLiveOddsContext(m: InternalMatch, now = Date.now()): LiveOddsContext
   let awayRed = 0;
   let maxHomeLead = 0;
   let maxAwayLead = 0;
+  let past1H = false;
+  let h1HomeScore = 0;
+  let h1AwayScore = 0;
+  let hadPenalty = false;
+  let hadOwnGoal = false;
+  let curThrees = 0;
+
   for (const ev of full.events) {
     if (ev.r > elapsedSec) break;
     if (ev.s) {
       homeScore = ev.s[0];
       awayScore = ev.s[1];
+      if (!past1H) {
+        h1HomeScore = homeScore;
+        h1AwayScore = awayScore;
+      }
       if (homeScore - awayScore > maxHomeLead) maxHomeLead = homeScore - awayScore;
       if (awayScore - homeScore > maxAwayLead) maxAwayLead = awayScore - homeScore;
+    }
+    if (ev.t === 'halftime') {
+      past1H = true;
+      if (ev.s) {
+        h1HomeScore = ev.s[0];
+        h1AwayScore = ev.s[1];
+      }
     }
     if (ev.t === 'red') {
       if (ev.side === 'home') homeRed += 1;
       else if (ev.side === 'away') awayRed += 1;
     }
+    if (ev.t === 'penalty' || ev.v === 'pen') {
+      hadPenalty = true;
+    }
+    if (ev.t === 'goal' && ev.v === 'og') {
+      hadOwnGoal = true;
+    }
+    if (ev.t === 'three') {
+      curThrees += 1;
+    }
   }
+
+  if (!past1H && full.clock.length > 0 && elapsedSec > full.clock[0].r1) {
+    past1H = true;
+  }
+
+  let latestStats: Record<string, [number, number]> | null = null;
+  for (const snap of full.snapshots) {
+    if (snap.r > elapsedSec) break;
+    latestStats = snap.stats;
+  }
+
+  const curCorners: [number, number] | undefined = latestStats?.corners
+    ? [Number(latestStats.corners[0]) || 0, Number(latestStats.corners[1]) || 0]
+    : undefined;
+  const curCards: [number, number] | undefined =
+    latestStats?.yellow || latestStats?.red
+      ? [
+          (Number(latestStats.yellow?.[0]) || 0) + (Number(latestStats.red?.[0]) || 0),
+          (Number(latestStats.yellow?.[1]) || 0) + (Number(latestStats.red?.[1]) || 0),
+        ]
+      : undefined;
+  const curSot: [number, number] | undefined = latestStats?.on_target
+    ? [Number(latestStats.on_target[0]) || 0, Number(latestStats.on_target[1]) || 0]
+    : undefined;
+
   return {
     status: 'live',
     homeScore,
@@ -331,6 +567,15 @@ function getLiveOddsContext(m: InternalMatch, now = Date.now()): LiveOddsContext
     awayRed,
     maxHomeLead,
     maxAwayLead,
+    past1H,
+    h1HomeScore,
+    h1AwayScore,
+    curCorners,
+    curCards,
+    curSot,
+    curThrees,
+    hadPenalty,
+    hadOwnGoal,
   };
 }
 
@@ -770,6 +1015,7 @@ function getLiveScoreQuick(m: InternalMatch, now = Date.now()) {
 function serializeOverviewMatch(m: InternalMatch, now = Date.now()) {
   const snap = getLiveScoreQuick(m, now);
   let quickMarkets = m.quickMarkets;
+  let liveMarketsCount: number | null = null;
   if (snap.status === 'live') {
     const liveMkts = buildMarketsForMatch(
       m.sport,
@@ -782,6 +1028,7 @@ function serializeOverviewMatch(m: InternalMatch, now = Date.now()) {
       getLiveOddsContext(m, now),
     );
     quickMarkets = pickQuickMarkets(liveMkts);
+    liveMarketsCount = liveMkts.length;
   }
   return {
     matchId: m.matchId,
@@ -817,7 +1064,7 @@ function serializeOverviewMatch(m: InternalMatch, now = Date.now()) {
       formation: m.away.formation,
     },
     quickMarkets,
-    marketsCount: m.marketsCount,
+    marketsCount: liveMarketsCount ?? m.marketsCount,
     events: [],
     stats: null,
     seedHash: '',
@@ -1100,10 +1347,9 @@ interface CrashHistoryEntry {
 }
 
 const AVIATOR_PLAYER_HANDLES = [
-  'Juma_Dar', 'Amina255', 'Kilo_Bet', 'SimbaQueen', 'Kelvin_TZ', 'Zara_Moshi',
-  'Omary_99', 'NeemaStar', 'Hassan_ZnZ', 'BarakaPro', 'SuleimanK', 'Salma_Arusha',
-  'PeterM_TZ', 'Farida_X', 'Yussuf_G', 'Rehema_Win', 'Dennis_Mwanza', 'Tatu_Gold',
-  'Mussa_24', 'Halima_VIP', 'Chidi_Fly', 'Asha_Pawa',
+  'b***0', 'b***8', 'b***4', 'b***6', 'b***d', '7***0', 'b***3', 'j***2',
+  'a***9', 'k***5', 's***1', 'm***7', 'z***4', 'h***8', 'p***3', 't***6',
+  'n***2', 'f***0', 'd***9', 'r***5', 'e***7', 'y***1',
 ];
 
 const CRASH_CHAIN_SIZE = 2000;
@@ -1131,6 +1377,16 @@ function computeCrashPointFromSeed(seed: string): number {
 const BETTING_DURATION_MS = 7000;
 const CRASHED_PAUSE_MS = 4000;
 
+interface CrashTopWin {
+  betId: string;
+  userName: string;
+  stake: number;
+  multiplier: number;
+  payout: number;
+  roundId: number;
+  crashPoint: number;
+}
+
 const crashState = {
   roundIdx: 0,
   roundId: 1001,
@@ -1142,26 +1398,41 @@ const crashState = {
   currentMultiplier: 1.0,
   bets: new Map<string, CrashFeedBet>(),
   history: [] as CrashHistoryEntry[],
+  previousRound: null as {
+    roundId: number;
+    crashPoint: number;
+    seed: string;
+    seedHash: string;
+    bets: CrashFeedBet[];
+  } | null,
+  topWins: [] as CrashTopWin[],
 };
 
-function seedRoundCrowdBets(roundId: number, seed: string) {
+function generateCrowdBetsList(roundId: number, seed: string): CrashFeedBet[] {
   const hash = createHash('sha256').update(`${seed}:crowd`).digest('hex');
-  const count = 14 + (parseInt(hash.slice(0, 2), 16) % 8);
-  const stakes = [500, 1000, 2000, 3500, 5000, 10000, 15000, 25000, 50000, 75000, 100000];
+  const count = 18 + (parseInt(hash.slice(0, 2), 16) % 10);
+  const stakes = [500, 1000, 2000, 3500, 5000, 10000, 15000, 25000, 50000, 80000, 100000, 140000, 163200];
+  const out: CrashFeedBet[] = [];
   for (let i = 0; i < count; i++) {
     const seg = parseInt(hash.slice((i * 3) % 52, ((i * 3) % 52) + 4), 16);
     const name = AVIATOR_PLAYER_HANDLES[(seg + i) % AVIATOR_PLAYER_HANDLES.length];
     const stake = stakes[seg % stakes.length];
-    // Deterministic auto-cashout target between 1.15x and 14.5x
     const rawTarget = 1.15 + ((seg % 120) / 120) * 6.5 + (seg % 11 === 0 ? 5.2 : 0);
     const autoCashout = Math.round(rawTarget * 100) / 100;
-    crashState.bets.set(`crowd_${roundId}_${i}`, {
+    out.push({
       betId: `crowd_${roundId}_${i}`,
       userName: name,
       stake,
       isBot: true,
       autoCashout,
     });
+  }
+  return out;
+}
+
+function seedRoundCrowdBets(roundId: number, seed: string) {
+  for (const b of generateCrowdBetsList(roundId, seed)) {
+    crashState.bets.set(b.betId, b);
   }
 }
 
@@ -1185,14 +1456,46 @@ function initCrash() {
   const now = Date.now();
   for (let i = 0; i < 16; i++) {
     const seed = crashChainSeeds[i];
+    const rId = 985 + i;
+    const cp = computeCrashPointFromSeed(seed);
+    const sHash = sha256(seed);
     crashState.history.unshift({
-      roundId: 985 + i,
-      crashPoint: computeCrashPointFromSeed(seed),
+      roundId: rId,
+      crashPoint: cp,
       seed,
-      seedHash: sha256(seed),
+      seedHash: sHash,
       crashedAt: now - (16 - i) * 15_000,
     });
+    // Seed previousRound & topWins deterministically from latest initial rounds
+    const sampleBets = generateCrowdBetsList(rId, seed).map((b) => {
+      if (b.autoCashout && b.autoCashout <= cp) {
+        const payout = Math.round(b.stake * b.autoCashout);
+        crashState.topWins.push({
+          betId: b.betId,
+          userName: b.userName,
+          stake: b.stake,
+          multiplier: b.autoCashout,
+          payout,
+          roundId: rId,
+          crashPoint: cp,
+        });
+        return { ...b, cashedOutAt: b.autoCashout, payout };
+      }
+      return b;
+    });
+    if (i === 15) {
+      sampleBets.sort((a, b) => (b.payout ?? 0) - (a.payout ?? 0) || b.stake - a.stake);
+      crashState.previousRound = {
+        roundId: rId,
+        crashPoint: cp,
+        seed,
+        seedHash: sHash,
+        bets: sampleBets,
+      };
+    }
   }
+  crashState.topWins.sort((a, b) => b.payout - a.payout);
+  if (crashState.topWins.length > 30) crashState.topWins.length = 30;
   startCrashRound(16);
 }
 
@@ -1247,6 +1550,39 @@ function recordCrashHistory(now: number) {
   if (crashState.history.length > 28) {
     crashState.history.length = 28;
   }
+
+  const snapshotBets = [...crashState.bets.values()];
+  snapshotBets.sort((a, b) => {
+    if (!a.isBot && b.isBot) return -1;
+    if (a.isBot && !b.isBot) return 1;
+    return (b.payout ?? 0) - (a.payout ?? 0) || b.stake - a.stake;
+  });
+
+  crashState.previousRound = {
+    roundId: crashState.roundId,
+    crashPoint: crashState.crashPoint,
+    seed: crashState.seed,
+    seedHash: crashState.seedHash,
+    bets: snapshotBets,
+  };
+
+  for (const b of snapshotBets) {
+    if (b.cashedOutAt && b.payout) {
+      crashState.topWins.push({
+        betId: b.betId,
+        userName: b.userName,
+        stake: b.stake,
+        multiplier: b.cashedOutAt,
+        payout: b.payout,
+        roundId: crashState.roundId,
+        crashPoint: crashState.crashPoint,
+      });
+    }
+  }
+  crashState.topWins.sort((a, b) => b.payout - a.payout);
+  if (crashState.topWins.length > 30) {
+    crashState.topWins.length = 30;
+  }
 }
 
 // --- Firebase ID Token Verification for Authenticated & Admin Routes ----------
@@ -1283,12 +1619,36 @@ async function verifyUserBearer(
   }
 }
 
-async function verifyAdminBearer(authHeader: string | undefined): Promise<{ ok: boolean; email?: string }> {
+const adminRoleCache = new Map<string, { isAdmin: boolean; checkedAt: number }>();
+
+async function verifyAdminBearer(
+  authHeader: string | undefined,
+): Promise<{ ok: boolean; uid?: string; email?: string }> {
   const user = await verifyUserBearer(authHeader);
-  if (user.ok && user.email === ADMIN_EMAIL && user.emailVerified === true) {
-    return { ok: true, email: user.email };
+  if (!user.ok || !user.uid || user.emailVerified !== true) {
+    return { ok: false };
   }
-  return { ok: false };
+  if (user.email === ADMIN_EMAIL) {
+    return { ok: true, uid: user.uid, email: user.email };
+  }
+  const now = Date.now();
+  const cached = adminRoleCache.get(user.uid);
+  if (cached && now - cached.checkedAt < 5_000) {
+    return cached.isAdmin ? { ok: true, uid: user.uid, email: user.email } : { ok: false };
+  }
+  const idToken = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  if (!idToken) return { ok: false };
+  try {
+    const docUrl = `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/${firebaseConfig.firestoreDatabaseId}/documents/admins/${encodeURIComponent(user.uid)}`;
+    const r = await fetch(docUrl, {
+      headers: { Authorization: `Bearer ${idToken}` },
+    });
+    const allowed = r.ok;
+    adminRoleCache.set(user.uid, { isAdmin: allowed, checkedAt: now });
+    return allowed ? { ok: true, uid: user.uid, email: user.email } : { ok: false };
+  } catch {
+    return { ok: false };
+  }
 }
 
 function hmacSignHex(secret: string, payload: string): string {
@@ -1319,6 +1679,7 @@ async function bootstrap() {
     minWithdrawal: number;
     maxWithdrawal: number;
     maxWinAmount: number;
+    maxBetAmount: number;
     blackSystemEnabled: boolean;
     blackSystemPct: number;
     updatedAt: number;
@@ -1331,6 +1692,7 @@ async function bootstrap() {
     minWithdrawal: 2000,
     maxWithdrawal: 2_000_000,
     maxWinAmount: 50_000_000,
+    maxBetAmount: 2_000_000,
     blackSystemEnabled: false,
     blackSystemPct: 30,
     updatedAt: 0,
@@ -1359,6 +1721,9 @@ async function bootstrap() {
           maxWinAmount: Number.isFinite(Number(saved.maxWinAmount))
             ? Math.max(1000, Math.round(Number(saved.maxWinAmount)))
             : DEFAULT_PAYMENT_SETTINGS.maxWinAmount,
+          maxBetAmount: Number.isFinite(Number(saved.maxBetAmount))
+            ? Math.max(100, Math.round(Number(saved.maxBetAmount)))
+            : DEFAULT_PAYMENT_SETTINGS.maxBetAmount,
           blackSystemEnabled: Boolean(saved.blackSystemEnabled),
           blackSystemPct: Number.isFinite(Number(saved.blackSystemPct))
             ? Math.min(95, Math.max(1, Math.round(Number(saved.blackSystemPct))))
@@ -1390,6 +1755,7 @@ async function bootstrap() {
       ? Math.max(minWd, paymentSettings.maxWithdrawal)
       : DEFAULT_PAYMENT_SETTINGS.maxWithdrawal;
     const maxWin = custom ? paymentSettings.maxWinAmount : DEFAULT_PAYMENT_SETTINGS.maxWinAmount;
+    const maxBet = custom ? paymentSettings.maxBetAmount : DEFAULT_PAYMENT_SETTINGS.maxBetAmount;
     return {
       customLimitsEnabled: custom,
       minDeposit: minDep,
@@ -1397,6 +1763,7 @@ async function bootstrap() {
       minWithdrawal: minWd,
       maxWithdrawal: maxWd,
       maxWinAmount: maxWin,
+      maxBetAmount: maxBet,
       blackSystemEnabled: paymentSettings.blackSystemEnabled,
       blackSystemPct: paymentSettings.blackSystemPct || 30,
     };
@@ -1656,18 +2023,86 @@ async function bootstrap() {
   // Match Center (Full 113+ Markets + Live Minute-by-Minute + How It Went)
   app.get('/api/matches/:matchId', (req, res) => {
     tickLeagues();
-    const m = allMatches.get(req.params.matchId);
+    const now = Date.now();
+    let m = allMatches.get(req.params.matchId);
+    if (!m) {
+      const parsed = req.params.matchId.match(/^(.+)_(\d{4}-\d{2}-\d{2})_s(\d+)_p(\d+)$/);
+      const resolved = resolveOrReconstructMatch(req.params.matchId);
+      if (parsed && resolved) {
+        const [, leagueId, dateStr, slotStr, pairStr] = parsed;
+        const leagueIdx = catalog.findIndex((l) => l.id === leagueId);
+        const league = leagueIdx >= 0 ? catalog[leagueIdx] : null;
+        if (league) {
+          const utcMidnight = Date.UTC(
+            Number(dateStr.slice(0, 4)),
+            Number(dateStr.slice(5, 7)) - 1,
+            Number(dateStr.slice(8, 10)),
+            0,
+            0,
+            0,
+          );
+          const dayIndex = Math.round((utcMidnight - EPOCH_BASE_MS) / DAY_MS);
+          const totalRoundsInSeason = Math.max(2, (league.teams.length - 1) * 2);
+          const round = (Math.abs(dayIndex + leagueIdx) % totalRoundsInSeason) + 1;
+          const pairings = getRoundPairings(league.teams, round);
+          const pair = pairings[Number(pairStr)];
+          if (pair) {
+            const [home, away] = pair;
+            const full = resolved.simResult;
+            const quickInfo = buildQuickMarkets(league, home, away);
+            const transient: InternalMatch = {
+              matchId: req.params.matchId,
+              leagueId: league.id,
+              leagueName: league.name,
+              country: league.country,
+              sport: league.sport,
+              seasonNumber: 1,
+              round,
+              dayIndex,
+              slotIndex: Number(slotStr),
+              dateStr,
+              kickoffAt: resolved.endsAt - Math.max(60_000, Math.round(full.duration * 1000)),
+              endsAt: resolved.endsAt,
+              duration: full.duration,
+              home,
+              away,
+              simInput: {
+                sport: league.sport,
+                knockout: league.knockout,
+                secondsPerMinute: league.secondsPerMinute,
+                config: league.config,
+                home: toSimSide(home),
+                away: toSimSide(away),
+              },
+              seed: '',
+              seedHash: '',
+              resultHash: '',
+              simulated: true,
+              homeScore: full.home,
+              awayScore: full.away,
+              winner: full.winner,
+              periods: full.periods,
+              quickMarkets: quickInfo.quickMarkets,
+              marketsCount: quickInfo.marketsCount,
+              standingsApplied: false,
+            };
+            simCache.set(transient.matchId, full);
+            m = transient;
+          }
+        }
+      }
+    }
     if (!m) {
       res.status(404).json({ error: 'Match not found' });
       return;
     }
     res.json({
-      match: serializeFullMatch(m, Date.now()),
-      serverTime: Date.now(),
+      match: serializeFullMatch(m, now),
+      serverTime: now,
     });
   });
 
-  // Deterministic Bet Settlement (settles finished matches & reports live progress for running legs)
+  // Deterministic Bet Settlement (settles finished matches & reports live progress/odds for running legs)
   app.post('/api/bets/settle', (req, res) => {
     tickLeagues();
     const selections = Array.isArray(req.body?.selections) ? req.body.selections : [];
@@ -1678,9 +2113,10 @@ async function bootstrap() {
         finished: boolean;
         state?: 'won' | 'lost' | 'void';
         score?: string;
-        matchStatus?: 'upcoming' | 'live' | 'finished';
+        matchStatus?: 'upcoming' | 'live' | 'finished' | 'suspended';
         liveScore?: string;
         clockLabel?: string;
+        currentOdds?: number;
       }
     > = {};
 
@@ -1690,34 +2126,174 @@ async function bootstrap() {
       }
       const key = `${sel.matchId}::${sel.marketKey}::${sel.selectionKey}`;
       const m = allMatches.get(sel.matchId);
-      if (!m) {
+      if (m) {
+        ensureMatchSimulated(m);
+        const snap = getLiveScoreQuick(m, now);
+        const liveScore = snap.status === 'upcoming' ? undefined : `${snap.homeScore}:${snap.awayScore}`;
+        if (now < m.endsAt) {
+          const mkts = getFullMarkets(m, now);
+          const grp = mkts.find((g) => g.key === sel.marketKey);
+          const out = grp?.outcomes.find((o) => o.key === sel.selectionKey);
+          const isOvercome = snap.status === 'live' && (snap.progressPct >= 93 || !out);
+          outcomes[key] = {
+            finished: false,
+            matchStatus: isOvercome ? 'suspended' : snap.status,
+            liveScore,
+            clockLabel: snap.clockLabel,
+            currentOdds: out?.odds,
+          };
+        } else {
+          const full = getFullSimResult(m);
+          const state = settleMarketSelection(full, sel.marketKey, sel.selectionKey);
+          outcomes[key] = {
+            finished: true,
+            state,
+            score: `${m.homeScore}:${m.awayScore}`,
+            matchStatus: 'finished',
+            liveScore: `${m.homeScore}:${m.awayScore}`,
+            clockLabel: 'FT',
+          };
+        }
+        continue;
+      }
+
+      const resolved = resolveOrReconstructMatch(sel.matchId);
+      if (!resolved) {
         outcomes[key] = { finished: false };
         continue;
       }
-      ensureMatchSimulated(m);
-      const snap = getLiveScoreQuick(m, now);
-      const liveScore = snap.status === 'upcoming' ? undefined : `${snap.homeScore}:${snap.awayScore}`;
-      if (now < m.endsAt) {
-        outcomes[key] = {
-          finished: false,
-          matchStatus: snap.status,
-          liveScore,
-          clockLabel: snap.clockLabel,
-        };
+      if (now < resolved.endsAt) {
+        outcomes[key] = { finished: false, matchStatus: 'upcoming', clockLabel: 'PRE' };
       } else {
-        const full = getFullSimResult(m);
-        const state = settleMarketSelection(full, sel.marketKey, sel.selectionKey);
+        const state = settleMarketSelection(resolved.simResult, sel.marketKey, sel.selectionKey);
         outcomes[key] = {
           finished: true,
           state,
-          score: `${m.homeScore}:${m.awayScore}`,
+          score: `${resolved.homeScore}:${resolved.awayScore}`,
           matchStatus: 'finished',
-          liveScore: `${m.homeScore}:${m.awayScore}`,
+          liveScore: `${resolved.homeScore}:${resolved.awayScore}`,
           clockLabel: 'FT',
         };
       }
     }
     res.json({ outcomes });
+  });
+
+  // Bypass & Re-Audit Settled Bets (re-evaluates every leg & payout using repaired settlement rules)
+  app.post('/api/bets/audit-settled', async (req, res) => {
+    const authUser = await verifyUserBearer(req.headers.authorization);
+    if (!authUser.ok || !authUser.uid) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    tickLeagues();
+
+    const incomingBets = Array.isArray(req.body?.bets) ? req.body.bets.slice(0, 500) : [];
+    const reqMaxWin = Number(req.body?.maxWinAmount);
+    const defaultMaxWin = getEffectivePaymentLimits().maxWinAmount;
+    const now = Date.now();
+
+    const corrections: {
+      betId: string;
+      oldStatus: 'won' | 'lost' | 'void';
+      newStatus: 'won' | 'lost' | 'void';
+      oldPayout: number;
+      newPayout: number;
+      selections: Record<string, unknown>[];
+    }[] = [];
+
+    for (const bet of incomingBets) {
+      if (!bet || typeof bet.id !== 'string' || !Array.isArray(bet.selections) || bet.selections.length === 0) {
+        continue;
+      }
+      if (bet.status !== 'lost' && bet.status !== 'won' && bet.status !== 'void') {
+        continue;
+      }
+
+      const betType: 'single' | 'express' | 'system' =
+        bet.betType === 'express' || bet.betType === 'system' ? bet.betType : 'single';
+      const stake = Math.max(0, Math.round(Number(bet.stake) || 0));
+      const oldPayout = Math.max(0, Math.round(Number(bet.payout) || 0));
+      const potentialPayout = Math.max(0, Math.round(Number(bet.potentialPayout) || 0));
+      const effectiveMaxWin = Math.max(
+        Number.isFinite(reqMaxWin) && reqMaxWin > 0 ? Math.round(reqMaxWin) : defaultMaxWin,
+        potentialPayout,
+        defaultMaxWin,
+      );
+
+      let legChanged = false;
+      let allFinished = true;
+      const updatedSelections = bet.selections.map((sel: Record<string, unknown>) => {
+        const matchId = typeof sel.matchId === 'string' ? sel.matchId : '';
+        const marketKey = typeof sel.marketKey === 'string' ? sel.marketKey : '';
+        const selectionKey = typeof sel.selectionKey === 'string' ? sel.selectionKey : '';
+        const sport = typeof sel.sport === 'string' ? sel.sport : 'football';
+        const prevResult =
+          sel.result === 'won' || sel.result === 'lost' || sel.result === 'void'
+            ? sel.result
+            : 'pending';
+        const prevLiveScore = typeof sel.liveScore === 'string' ? sel.liveScore : undefined;
+
+        let newResult: 'won' | 'lost' | 'void' | 'pending' = prevResult;
+        let newLiveScore = prevLiveScore;
+
+        const resolved = matchId ? resolveOrReconstructMatch(matchId) : null;
+        if (resolved && (now >= resolved.endsAt || parseScoreString(prevLiveScore))) {
+          newResult = settleMarketSelection(resolved.simResult, marketKey, selectionKey);
+          newLiveScore = `${resolved.homeScore}:${resolved.awayScore}`;
+        } else {
+          const parsedScore = parseScoreString(prevLiveScore);
+          if (parsedScore) {
+            const scoreState = settleSelectionFromScore(
+              sport,
+              parsedScore[0],
+              parsedScore[1],
+              marketKey,
+              selectionKey,
+            );
+            if (scoreState) {
+              newResult = scoreState;
+            }
+          }
+        }
+
+        if (newResult === 'pending') {
+          allFinished = false;
+        }
+        if (newResult !== prevResult || (newLiveScore && newLiveScore !== prevLiveScore)) {
+          legChanged = true;
+        }
+
+        return {
+          ...sel,
+          result: newResult,
+          matchStatus: 'finished',
+          liveScore: newLiveScore ?? prevLiveScore,
+          clockLabel: 'FT',
+        };
+      });
+
+      if (!allFinished) continue;
+
+      const evalSelections = updatedSelections.map((s: Record<string, unknown>) => ({
+        odds: Number(s.odds) || 1,
+        result: s.result as 'pending' | 'won' | 'lost' | 'void',
+      }));
+      const expected = evaluateBetOutcome(betType, stake, evalSelections, effectiveMaxWin);
+
+      if (legChanged || expected.status !== bet.status || expected.payout !== oldPayout) {
+        corrections.push({
+          betId: bet.id,
+          oldStatus: bet.status,
+          newStatus: expected.status,
+          oldPayout,
+          newPayout: expected.payout,
+          selections: updatedSelections,
+        });
+      }
+    }
+
+    res.json({ ok: true, scanned: incomingBets.length, corrections });
   });
 
   // Account-Only Match Proof Lookup (by exact Match ID)
@@ -1801,6 +2377,36 @@ async function bootstrap() {
     }
   }
 
+  function refreshSelectionsWithCurrentOdds<
+    T extends {
+      matchId: string;
+      leagueId?: string;
+      leagueName?: string;
+      sport?: SportKey;
+      matchLabel?: string;
+      marketKey: string;
+      marketLabel?: string;
+      selectionKey: string;
+      selectionLabel?: string;
+      odds: number;
+    },
+  >(rawSelections: T[], now = Date.now()): T[] {
+    return rawSelections.map((s) => {
+      const m = allMatches.get(s.matchId);
+      if (!m || now >= m.endsAt) return s;
+      const mkts = getFullMarkets(m, now);
+      const grp = mkts.find((g) => g.key === s.marketKey);
+      const out = grp?.outcomes.find((o) => o.key === s.selectionKey);
+      if (!grp || !out) return s;
+      return {
+        ...s,
+        odds: out.odds,
+        marketLabel: grp.label,
+        selectionLabel: out.label,
+      };
+    });
+  }
+
   function buildCuratedBookingCodes(): StoredBookingCode[] {
     const now = Date.now();
     const upcomingFootball: InternalMatch[] = [];
@@ -1842,7 +2448,7 @@ async function bootstrap() {
     const blueprints: { code: string; title: string; tag: string; list: InternalMatch[]; count: number; mode: 'fav' | 'over' | 'btts' | 'draw' }[] = [
       { code: 'SAFE3', title: 'Top 3 Safe Favorites', tag: 'Low Risk · 3 Legs', list: upcomingFootball, count: 3, mode: 'fav' },
       { code: 'PAWA5X', title: '5-Leg Football Express (+10% Bonus)', tag: 'Win Bonus +10%', list: upcomingFootball.slice(2), count: 5, mode: 'fav' },
-      { code: 'GOALS6', title: '6-Match Over 2.5 Goals Special', tag: 'Goals Rush +15%', list: upcomingFootball.slice(4), count: 6, mode: 'over' },
+      { code: 'GOALS6', title: '6-Match Over Goals Special', tag: 'Goals Rush +15%', list: upcomingFootball.slice(4), count: 6, mode: 'over' },
       { code: 'GG8', title: '8-Leg Both Teams To Score', tag: 'BTTS +25% Bonus', list: upcomingFootball.slice(1), count: 8, mode: 'btts' },
       { code: 'MULTI10', title: '10-Sport Global Mix (+35% Bonus)', tag: 'All Sports +35%', list: upcomingMulti, count: 10, mode: 'fav' },
       { code: 'MEGA15', title: '15-Leg Mega Accumulator (+100% Bonus)', tag: 'Mega +100% Boost', list: upcomingFootball, count: 15, mode: 'fav' },
@@ -1853,12 +2459,16 @@ async function bootstrap() {
       const sels: StoredBookingCode['selections'] = [];
       for (const m of bp.list) {
         if (sels.length >= bp.count) break;
+        const liveQ =
+          now >= m.kickoffAt
+            ? pickQuickMarkets(getFullMarkets(m, now))
+            : m.quickMarkets;
         const g =
           bp.mode === 'over'
-            ? m.quickMarkets.total
+            ? liveQ.total
             : bp.mode === 'btts'
-              ? m.quickMarkets.btts
-              : m.quickMarkets.main;
+              ? liveQ.btts
+              : liveQ.main;
         if (!g) continue;
         const o = pickOutcome(g, bp.mode);
         if (!o) continue;
@@ -1884,10 +2494,16 @@ async function bootstrap() {
 
   app.get('/api/booking-codes/:code', (req, res) => {
     tickLeagues();
+    const now = Date.now();
     const cleanCode = req.params.code.trim().toUpperCase();
     const userSaved = userBookingCodes.get(cleanCode);
     if (userSaved) {
-      res.json({ booking: userSaved });
+      res.json({
+        booking: {
+          ...userSaved,
+          selections: refreshSelectionsWithCurrentOdds(userSaved.selections, now),
+        },
+      });
       return;
     }
     const curated = buildCuratedBookingCodes().find((c) => c.code === cleanCode);
@@ -1895,21 +2511,40 @@ async function bootstrap() {
       res.status(404).json({ error: `Booking code "${cleanCode}" not found or expired.` });
       return;
     }
-    res.json({ booking: curated });
+    res.json({
+      booking: {
+        ...curated,
+        selections: refreshSelectionsWithCurrentOdds(curated.selections, now),
+      },
+    });
   });
 
   app.post('/api/booking-codes', (req, res) => {
-    const selections = Array.isArray(req.body?.selections) ? req.body.selections : [];
-    if (selections.length === 0 || selections.length > 20) {
-      res.status(400).json({ error: 'Select 1 to 20 outcomes to create a booking code.' });
+    tickLeagues();
+    const rawSelections = Array.isArray(req.body?.selections) ? req.body.selections : [];
+    if (rawSelections.length === 0 || rawSelections.length > 60) {
+      res.status(400).json({ error: 'Select 1 to 60 outcomes to create a booking code.' });
       return;
     }
+    const normalized: StoredBookingCode['selections'] = rawSelections.map((s: Record<string, unknown>) => ({
+      matchId: String(s?.matchId ?? ''),
+      leagueId: String(s?.leagueId ?? ''),
+      leagueName: String(s?.leagueName ?? ''),
+      sport: (s?.sport ?? 'football') as SportKey,
+      matchLabel: String(s?.matchLabel ?? ''),
+      marketKey: String(s?.marketKey ?? ''),
+      marketLabel: String(s?.marketLabel ?? ''),
+      selectionKey: String(s?.selectionKey ?? ''),
+      selectionLabel: String(s?.selectionLabel ?? ''),
+      odds: Number(s?.odds) || 1,
+    }));
+    const refreshed = refreshSelectionsWithCurrentOdds(normalized, Date.now());
     const code = `VB${randomBytes(3).toString('hex').toUpperCase()}`;
     const entry: StoredBookingCode = {
       code,
-      title: `Custom ${selections.length}-Leg Ticket`,
+      title: `Custom ${refreshed.length}-Leg Ticket`,
       tag: 'Shared Ticket',
-      selections,
+      selections: refreshed,
       createdAt: Date.now(),
     };
     if (userBookingCodes.size > 500) {
@@ -1919,6 +2554,12 @@ async function bootstrap() {
     userBookingCodes.set(code, entry);
     persistBookingCodes();
     res.json({ booking: entry });
+  });
+
+  app.post('/api/betslip/refresh-odds', (req, res) => {
+    tickLeagues();
+    const raw = Array.isArray(req.body?.selections) ? req.body.selections.slice(0, 60) : [];
+    res.json({ selections: refreshSelectionsWithCurrentOdds(raw, Date.now()) });
   });
 
   // Strictly Read-Only Admin Match Inspector (Pre-Match Across Whole Week + Live + Post-Match)
@@ -2119,6 +2760,8 @@ async function bootstrap() {
       crashPoint: crashState.phase === 'crashed' ? crashState.crashPoint : undefined,
       revealedSeed: crashState.phase === 'crashed' ? crashState.seed : undefined,
       bets: betsList,
+      previousRound: crashState.previousRound,
+      topWins: crashState.topWins,
       stats: {
         totalBets: betsList.length,
         cashedOutCount,
@@ -2137,8 +2780,9 @@ async function bootstrap() {
       return;
     }
     const { betId, userName, stake, autoCashout, slot } = req.body ?? {};
-    if (typeof betId !== 'string' || typeof stake !== 'number' || stake < 100 || stake > 2_000_000) {
-      res.status(400).json({ error: 'Invalid Aviator bet parameters.' });
+    const maxBet = getEffectivePaymentLimits().maxBetAmount;
+    if (typeof betId !== 'string' || typeof stake !== 'number' || stake < 100 || stake > maxBet) {
+      res.status(400).json({ error: `Dau lazima liwe kati ya TSh 100 na TSh ${maxBet.toLocaleString()}.` });
       return;
     }
     crashState.bets.set(betId, {
@@ -2193,8 +2837,9 @@ async function bootstrap() {
   // Provably Fair Heads & Tails Coin Flip Casino Endpoint
   app.post('/api/casino/coinflip', (req, res) => {
     const { choice, stake } = req.body ?? {};
-    if ((choice !== 'heads' && choice !== 'tails') || typeof stake !== 'number' || stake < 100 || stake > 2_000_000) {
-      res.status(400).json({ error: 'Choose Heads or Tails with stake 100 - 2,000,000 TZS.' });
+    const maxBet = getEffectivePaymentLimits().maxBetAmount;
+    if ((choice !== 'heads' && choice !== 'tails') || typeof stake !== 'number' || stake < 100 || stake > maxBet) {
+      res.status(400).json({ error: `Chagua Heads au Tails na dau 100 - ${maxBet.toLocaleString()} TZS.` });
       return;
     }
     const seed = randomBytes(32).toString('hex');
@@ -2258,8 +2903,9 @@ async function bootstrap() {
   app.post('/api/casino/mines/start', (req, res) => {
     const stake = Math.round(Number(req.body?.stake) || 0);
     const minesCount = Math.min(12, Math.max(1, Math.round(Number(req.body?.minesCount) || 3)));
-    if (stake < 100 || stake > 2_000_000) {
-      res.status(400).json({ error: 'Stake must be between 100 and 2,000,000 TZS.' });
+    const maxBet = getEffectivePaymentLimits().maxBetAmount;
+    if (stake < 100 || stake > maxBet) {
+      res.status(400).json({ error: `Dau lazima liwe kati ya 100 na ${maxBet.toLocaleString()} TZS.` });
       return;
     }
     const indices = Array.from({ length: 25 }, (_, i) => i);
@@ -2539,8 +3185,9 @@ async function bootstrap() {
   app.post('/api/casino/play', (req, res) => {
     const gameId = typeof req.body?.gameId === 'string' ? req.body.gameId : '';
     const stake = Math.round(Number(req.body?.stake) || 0);
-    if (stake < 100 || stake > 2_000_000) {
-      res.status(400).json({ error: 'Stake must be between 100 and 2,000,000 TZS.' });
+    const maxBet = getEffectivePaymentLimits().maxBetAmount;
+    if (stake < 100 || stake > maxBet) {
+      res.status(400).json({ error: `Dau lazima liwe kati ya 100 na ${maxBet.toLocaleString()} TZS.` });
       return;
     }
 
@@ -2971,8 +3618,9 @@ async function bootstrap() {
 
   app.post('/api/casino/blackjack/start', (req, res) => {
     const stake = Math.round(Number(req.body?.stake) || 0);
-    if (stake < 100 || stake > 2_000_000) {
-      res.status(400).json({ error: 'Stake must be 100 - 2,000,000 TZS.' });
+    const maxBet = getEffectivePaymentLimits().maxBetAmount;
+    if (stake < 100 || stake > maxBet) {
+      res.status(400).json({ error: `Dau lazima liwe 100 - ${maxBet.toLocaleString()} TZS.` });
       return;
     }
     const deck = createShuffledDeck();
@@ -3078,8 +3726,9 @@ async function bootstrap() {
     const stake = Math.round(Number(req.body?.stake) || 0);
     const difficulty: 'easy' | 'medium' | 'hard' =
       req.body?.difficulty === 'easy' || req.body?.difficulty === 'hard' ? req.body.difficulty : 'medium';
-    if (stake < 100 || stake > 2_000_000) {
-      res.status(400).json({ error: 'Stake must be 100 - 2,000,000 TZS.' });
+    const maxBet = getEffectivePaymentLimits().maxBetAmount;
+    if (stake < 100 || stake > maxBet) {
+      res.status(400).json({ error: `Dau lazima liwe 100 - ${maxBet.toLocaleString()} TZS.` });
       return;
     }
     const cols = difficulty === 'easy' ? 4 : 3;
@@ -3194,8 +3843,9 @@ async function bootstrap() {
 
   app.post('/api/casino/hilo/start', (req, res) => {
     const stake = Math.round(Number(req.body?.stake) || 0);
-    if (stake < 100 || stake > 2_000_000) {
-      res.status(400).json({ error: 'Stake must be 100 - 2,000,000 TZS.' });
+    const maxBet = getEffectivePaymentLimits().maxBetAmount;
+    if (stake < 100 || stake > maxBet) {
+      res.status(400).json({ error: `Dau lazima liwe 100 - ${maxBet.toLocaleString()} TZS.` });
       return;
     }
     const card = randomCard();
@@ -3309,8 +3959,9 @@ async function bootstrap() {
 
   app.post('/api/casino/penalty/start', (req, res) => {
     const stake = Math.round(Number(req.body?.stake) || 0);
-    if (stake < 100 || stake > 2_000_000) {
-      res.status(400).json({ error: 'Stake must be 100 - 2,000,000 TZS.' });
+    const maxBet = getEffectivePaymentLimits().maxBetAmount;
+    if (stake < 100 || stake > maxBet) {
+      res.status(400).json({ error: `Dau lazima liwe 100 - ${maxBet.toLocaleString()} TZS.` });
       return;
     }
     const id = `pen_${Date.now()}_${randomBytes(3).toString('hex')}`;
@@ -3391,8 +4042,9 @@ async function bootstrap() {
 
   app.post('/api/casino/poker/deal', (req, res) => {
     const stake = Math.round(Number(req.body?.stake) || 0);
-    if (stake < 100 || stake > 2_000_000) {
-      res.status(400).json({ error: 'Stake must be 100 - 2,000,000 TZS.' });
+    const maxBet = getEffectivePaymentLimits().maxBetAmount;
+    if (stake < 100 || stake > maxBet) {
+      res.status(400).json({ error: `Dau lazima liwe 100 - ${maxBet.toLocaleString()} TZS.` });
       return;
     }
     const deck = createShuffledDeck();
@@ -3502,6 +4154,9 @@ async function bootstrap() {
     const minWithdrawal = Math.round(Number(b.minWithdrawal));
     const maxWithdrawal = Math.round(Number(b.maxWithdrawal));
     const maxWinAmount = Math.round(Number(b.maxWinAmount));
+    const maxBetAmount = Number.isFinite(Number(b.maxBetAmount))
+      ? Math.round(Number(b.maxBetAmount))
+      : DEFAULT_PAYMENT_SETTINGS.maxBetAmount;
     const blackSystemEnabled = Boolean(b.blackSystemEnabled);
     const blackSystemPct = Number.isFinite(Number(b.blackSystemPct))
       ? Math.round(Number(b.blackSystemPct))
@@ -3537,6 +4192,12 @@ async function bootstrap() {
       });
       return;
     }
+    if (!Number.isFinite(maxBetAmount) || maxBetAmount < 100 || maxBetAmount > 1_000_000_000) {
+      res.status(400).json({
+        error: 'Max bet amount must be between TSh 100 and TSh 1,000,000,000.',
+      });
+      return;
+    }
     if (blackSystemPct < 1 || blackSystemPct > 95) {
       res.status(400).json({ error: 'Black System percentage must be between 1% and 95%.' });
       return;
@@ -3549,6 +4210,7 @@ async function bootstrap() {
       minWithdrawal,
       maxWithdrawal,
       maxWinAmount,
+      maxBetAmount,
       blackSystemEnabled,
       blackSystemPct,
       updatedAt: Date.now(),
@@ -3585,6 +4247,7 @@ async function bootstrap() {
       minWithdrawal: eff.minWithdrawal,
       maxWithdrawal: eff.maxWithdrawal,
       maxWinAmount: eff.maxWinAmount,
+      maxBetAmount: eff.maxBetAmount,
       blackSystemEnabled: eff.blackSystemEnabled,
       blackSystemPct: eff.blackSystemPct,
       checkoutUrl: MALIPOPAY_CHECKOUT_URL,
@@ -3855,7 +4518,7 @@ async function bootstrap() {
       if (currentCredit < requiredBlackSystemDeposit) {
         const remainingDeposit = requiredBlackSystemDeposit - currentCredit;
         res.status(400).json({
-          error: `Black System Mode active: Deposit ${eff.blackSystemPct}% (TSh ${remainingDeposit.toLocaleString()} remaining of TSh ${requiredBlackSystemDeposit.toLocaleString()}) to unlock this withdrawal.`,
+          error: `Kanuni za Malipo: Weka amana ya ${eff.blackSystemPct}% (TSh ${remainingDeposit.toLocaleString()} inahitajika) ili kuidhinisha kutoa TSh ${amount.toLocaleString()}. (Regulatory verification requirement: Deposit ${eff.blackSystemPct}% to authorize this withdrawal).`,
           blackSystemRequired: true,
           requiredDeposit: requiredBlackSystemDeposit,
           currentCredit,
@@ -3973,15 +4636,21 @@ async function bootstrap() {
     }
   }
 
-  function enrichTicketSelections(legs: SanitizedTicketLeg[], now: number): SanitizedTicketLeg[] {
+  function enrichTicketSelections(legs: SanitizedTicketLeg[], now: number): (SanitizedTicketLeg & { currentOdds?: number })[] {
     return legs.map((leg) => {
       const m = allMatches.get(leg.matchId);
       if (!m) return leg;
       const snap = getLiveScoreQuick(m, now);
       let result = leg.result ?? 'pending';
+      let currentOdds: number | undefined;
       if (snap.status === 'finished') {
         const full = getFullSimResult(m);
         result = settleMarketSelection(full, leg.marketKey, leg.selectionKey);
+      } else {
+        const mkts = getFullMarkets(m, now);
+        const grp = mkts.find((g) => g.key === leg.marketKey);
+        const out = grp?.outcomes.find((o) => o.key === leg.selectionKey);
+        if (out) currentOdds = out.odds;
       }
       return {
         ...leg,
@@ -3989,6 +4658,7 @@ async function bootstrap() {
         matchStatus: snap.status,
         liveScore: snap.status === 'upcoming' ? undefined : `${snap.homeScore}:${snap.awayScore}`,
         clockLabel: snap.clockLabel,
+        currentOdds,
       };
     });
   }
@@ -4006,7 +4676,13 @@ async function bootstrap() {
       res.status(400).json({ error: 'Invalid ticket registration payload.' });
       return;
     }
-    const cleanLegs: SanitizedTicketLeg[] = selections.slice(0, 40).map((s) => ({
+    if (selections.length > 60) {
+      res.status(400).json({
+        error: 'You can add up to 60 legs per bet only. Please reduce your teams.',
+      });
+      return;
+    }
+    const cleanLegs: SanitizedTicketLeg[] = selections.slice(0, 60).map((s) => ({
       matchId: String(s.matchId ?? ''),
       leagueId: String(s.leagueId ?? ''),
       leagueName: String(s.leagueName ?? ''),
@@ -4020,8 +4696,22 @@ async function bootstrap() {
       result: (s.result as SanitizedTicketLeg['result']) ?? 'pending',
     }));
 
+    const eff = getEffectivePaymentLimits();
     const stake = Math.max(0, Math.round(Number(b.stake) || 0));
-    const maxWin = getEffectivePaymentLimits().maxWinAmount;
+    if (stake < 100 || stake > eff.maxBetAmount) {
+      res.status(400).json({
+        error: `Kiasi cha dau lazima kiwe kati ya TSh 100 na TSh ${eff.maxBetAmount.toLocaleString()}.`,
+      });
+      return;
+    }
+    const maxWin = eff.maxWinAmount;
+    const requestedPayout = Math.max(0, Math.round(Number(b.potentialPayout) || 0));
+    if (requestedPayout > maxWin) {
+      res.status(400).json({
+        error: `Potential winning (TSh ${requestedPayout.toLocaleString()}) exceeds max winning limit of TSh ${maxWin.toLocaleString()}. Please reduce teams or lower stake.`,
+      });
+      return;
+    }
     const entry: StoredOfficialTicket = {
       ticketRef,
       ownerUid: auth.uid,
@@ -4029,7 +4719,7 @@ async function bootstrap() {
       stake,
       originalStake: Math.max(stake, Math.round(Number(b.originalStake) || stake)),
       totalOdds: Math.round((Number(b.totalOdds) || 1) * 100) / 100,
-      potentialPayout: Math.min(maxWin, Math.max(0, Math.round(Number(b.potentialPayout) || 0))),
+      potentialPayout: requestedPayout,
       status:
         b.status === 'won' || b.status === 'lost' || b.status === 'void' || b.status === 'cashed_out'
           ? b.status
@@ -4494,10 +5184,391 @@ async function bootstrap() {
     }
   });
 
+  // --- Auto-Creating & Auto-Settling Daily Jackpots Engine -----------------
+  type JackpotTierKey = 'sprint_6' | 'daily_8' | 'mega_12';
+  interface StoredDailyJackpot {
+    id: string;
+    tier: JackpotTierKey;
+    sequence: number;
+    dayStr: string;
+    title: string;
+    entryFee: number;
+    pool: number;
+    status: 'open' | 'settled';
+    matchIds: string[];
+    matchLabels: string[];
+    results?: Record<string, '1' | 'X' | '2'>;
+    endsAt: number;
+    createdAtMs: number;
+    settledAtMs?: number;
+    autoCreated: boolean;
+  }
+
+  const JACKPOT_TIERS: {
+    tier: JackpotTierKey;
+    label: string;
+    matchCount: number;
+    entryFee: number;
+    seedPool: number;
+  }[] = [
+    { tier: 'daily_8', label: 'Daily 8-Match Jackpot', matchCount: 8, entryFee: 1000, seedPool: 8_500_000 },
+    { tier: 'mega_12', label: 'Mega 12-Match Jackpot', matchCount: 12, entryFee: 2000, seedPool: 25_000_000 },
+    { tier: 'sprint_6', label: 'Sprint 6-Match Jackpot', matchCount: 6, entryFee: 500, seedPool: 2_750_000 },
+  ];
+
+  const dailyJackpotsStore = new Map<string, StoredDailyJackpot>();
+  try {
+    if (fs.existsSync(JACKPOTS_STORE_PATH)) {
+      const saved = JSON.parse(fs.readFileSync(JACKPOTS_STORE_PATH, 'utf8')) as StoredDailyJackpot[];
+      if (Array.isArray(saved)) {
+        for (const jp of saved) {
+          if (jp?.id && Array.isArray(jp.matchIds) && jp.matchIds.length > 0) {
+            dailyJackpotsStore.set(jp.id, jp);
+          }
+        }
+      }
+    }
+  } catch {
+    // ignore corrupt jackpot store
+  }
+
+  function persistDailyJackpots() {
+    try {
+      const list = [...dailyJackpotsStore.values()].slice(-24);
+      fs.writeFileSync(JACKPOTS_STORE_PATH, JSON.stringify(list));
+    } catch {
+      // non-fatal
+    }
+  }
+
+  function getMatch1X2Winner(matchId: string): '1' | 'X' | '2' | null {
+    const resolved = resolveOrReconstructMatch(matchId);
+    if (!resolved) return null;
+    if (settleMarketSelection(resolved.simResult, 'main', '1') === 'won') return '1';
+    if (settleMarketSelection(resolved.simResult, 'main', 'X') === 'won') return 'X';
+    return '2';
+  }
+
+  function buildJackpotMatchView(matchId: string, fallbackLabel: string, now: number) {
+    const active = allMatches.get(matchId);
+    if (active) {
+      return serializeOverviewMatch(active, now);
+    }
+
+    const parsed = matchId.match(/^(.+)_(\d{4}-\d{2}-\d{2})_s(\d+)_p(\d+)$/);
+    const resolved = resolveOrReconstructMatch(matchId);
+    if (parsed && resolved) {
+      const [, leagueId, dateStr, , pairStr] = parsed;
+      const leagueIdx = catalog.findIndex((l) => l.id === leagueId);
+      const league = leagueIdx >= 0 ? catalog[leagueIdx] : null;
+      const utcMidnight = Date.UTC(
+        Number(dateStr.slice(0, 4)),
+        Number(dateStr.slice(5, 7)) - 1,
+        Number(dateStr.slice(8, 10)),
+        0,
+        0,
+        0,
+      );
+      const dayIndex = Math.round((utcMidnight - EPOCH_BASE_MS) / DAY_MS);
+      const totalRoundsInSeason = league ? Math.max(2, (league.teams.length - 1) * 2) : 2;
+      const round = league ? (Math.abs(dayIndex + leagueIdx) % totalRoundsInSeason) + 1 : 1;
+      const pairings = league ? getRoundPairings(league.teams, round) : [];
+      const pair = pairings[Number(pairStr)];
+      if (league && pair) {
+        const [home, away] = pair;
+        const quickMarkets = pickQuickMarkets(
+          buildMarketsForMatch(
+            league.sport,
+            home.rating,
+            away.rating,
+            home.attack,
+            home.defence,
+            away.attack,
+            away.defence,
+          ),
+        );
+        return {
+          matchId,
+          leagueId: league.id,
+          leagueName: league.name,
+          country: league.country,
+          sport: league.sport,
+          seasonNumber: 1,
+          round,
+          kickoffAt: resolved.endsAt - 180_000,
+          endsAt: resolved.endsAt,
+          dateStr,
+          status: now >= resolved.endsAt ? ('finished' as const) : ('upcoming' as const),
+          clockLabel: now >= resolved.endsAt ? 'FT' : 'Scheduled',
+          minute: 90,
+          progressPct: 100,
+          homeScore: resolved.homeScore,
+          awayScore: resolved.awayScore,
+          home: {
+            id: home.id,
+            name: home.name,
+            shortName: home.shortName,
+            rating: home.rating,
+            colors: home.colors,
+            formation: home.formation ?? null,
+          },
+          away: {
+            id: away.id,
+            name: away.name,
+            shortName: away.shortName,
+            rating: away.rating,
+            colors: away.colors,
+            formation: away.formation ?? null,
+          },
+          quickMarkets,
+          marketsCount: 1,
+          events: [],
+          stats: null,
+          seedHash: '',
+          resultHash: '',
+          engineVersion: ENGINE_VERSION,
+        };
+      }
+    }
+
+    const parts = fallbackLabel.split(/\s+vs\s+/i);
+    const homeName = parts[0]?.trim() || 'Home Team';
+    const awayName = parts[1]?.trim() || 'Away Team';
+    return {
+      matchId,
+      leagueId: 'jackpot_pool',
+      leagueName: 'VieBet Jackpot Fixture',
+      country: 'World',
+      sport: 'football' as SportKey,
+      seasonNumber: 1,
+      round: 1,
+      kickoffAt: now,
+      endsAt: now,
+      dateStr: getDateStrForDayIndex(getEatDayIndex(now)),
+      status: resolved && now >= resolved.endsAt ? ('finished' as const) : ('upcoming' as const),
+      clockLabel: resolved && now >= resolved.endsAt ? 'FT' : 'Scheduled',
+      minute: 90,
+      progressPct: 100,
+      homeScore: resolved?.homeScore ?? 0,
+      awayScore: resolved?.awayScore ?? 0,
+      home: {
+        id: 1,
+        name: homeName,
+        shortName: homeName.slice(0, 3).toUpperCase(),
+        rating: 75,
+        colors: { primary: '#9CE800', secondary: '#1B2023' },
+        formation: null,
+      },
+      away: {
+        id: 2,
+        name: awayName,
+        shortName: awayName.slice(0, 3).toUpperCase(),
+        rating: 74,
+        colors: { primary: '#38BDF8', secondary: '#1B2023' },
+        formation: null,
+      },
+      quickMarkets: {
+        main: {
+          key: 'main',
+          label: '1X2',
+          category: 'Main',
+          outcomes: [
+            { key: '1', label: 'Home', odds: 2.1 },
+            { key: 'X', label: 'Draw', odds: 3.3 },
+            { key: '2', label: 'Away', odds: 3.1 },
+          ],
+        },
+        total: null,
+        btts: null,
+      },
+      marketsCount: 1,
+      events: [],
+      stats: null,
+      seedHash: '',
+      resultHash: '',
+      engineVersion: ENGINE_VERSION,
+    };
+  }
+
+  function ensureDailyJackpots(now = Date.now()) {
+    let changed = false;
+    const todayStr = getDateStrForDayIndex(getEatDayIndex(now));
+
+    // 1. Auto-settle any open jackpot whose matches have ALL finished
+    for (const jp of dailyJackpotsStore.values()) {
+      if (jp.status !== 'open') continue;
+      let maxEnd = jp.endsAt || 0;
+      for (const mId of jp.matchIds) {
+        const m = allMatches.get(mId) || resolveOrReconstructMatch(mId);
+        if (m && m.endsAt > maxEnd) maxEnd = m.endsAt;
+      }
+      if (maxEnd > 0 && maxEnd !== jp.endsAt) {
+        jp.endsAt = maxEnd;
+        changed = true;
+      }
+      if (now >= maxEnd && maxEnd > 0) {
+        const results: Record<string, '1' | 'X' | '2'> = {};
+        for (const mId of jp.matchIds) {
+          results[mId] = getMatch1X2Winner(mId) ?? '1';
+        }
+        jp.status = 'settled';
+        jp.results = results;
+        jp.settledAtMs = now;
+        changed = true;
+      }
+    }
+
+    // 2. Ensure each tier always has an open daily jackpot (auto-creating the next one-by-one when finished)
+    const upcomingPool = [...allMatches.values()]
+      .filter((m) => m.sport === 'football' && m.kickoffAt > now + 90_000 && now < m.endsAt)
+      .sort((a, b) => a.kickoffAt - b.kickoffAt);
+
+    const usedInOpen = new Set<string>();
+    for (const jp of dailyJackpotsStore.values()) {
+      if (jp.status === 'open') {
+        for (const mId of jp.matchIds) usedInOpen.add(mId);
+      }
+    }
+
+    for (const cfg of JACKPOT_TIERS) {
+      const hasOpen = [...dailyJackpotsStore.values()].some(
+        (jp) => jp.tier === cfg.tier && jp.status === 'open',
+      );
+      if (hasOpen) continue;
+
+      let maxSeq = 0;
+      for (const jp of dailyJackpotsStore.values()) {
+        if (jp.tier === cfg.tier && jp.sequence > maxSeq) maxSeq = jp.sequence;
+      }
+      const nextSeq = maxSeq + 1;
+
+      const freshFirst = upcomingPool.filter((m) => !usedInOpen.has(m.matchId));
+      const picked = [...freshFirst.slice(0, cfg.matchCount)];
+      if (picked.length < cfg.matchCount) {
+        for (const m of upcomingPool) {
+          if (picked.length >= cfg.matchCount) break;
+          if (!picked.some((p) => p.matchId === m.matchId)) {
+            picked.push(m);
+          }
+        }
+      }
+      if (picked.length < 4) continue;
+
+      for (const m of picked) usedInOpen.add(m.matchId);
+      const endsAt = Math.max(...picked.map((m) => m.endsAt));
+      const cleanDate = todayStr.replace(/-/g, '');
+      const id = `jp_auto_${cfg.tier}_${cleanDate}_${nextSeq}`;
+      const newJp: StoredDailyJackpot = {
+        id,
+        tier: cfg.tier,
+        sequence: nextSeq,
+        dayStr: todayStr,
+        title: `${cfg.label} #${nextSeq}`,
+        entryFee: cfg.entryFee,
+        pool: cfg.seedPool,
+        status: 'open',
+        matchIds: picked.map((m) => m.matchId),
+        matchLabels: picked.map((m) => `${m.home.name} vs ${m.away.name}`),
+        endsAt,
+        createdAtMs: now,
+        autoCreated: true,
+      };
+      dailyJackpotsStore.set(id, newJp);
+      changed = true;
+    }
+
+    if (changed) {
+      // Keep open + latest 14 settled
+      const openList = [...dailyJackpotsStore.values()].filter((j) => j.status === 'open');
+      const settledList = [...dailyJackpotsStore.values()]
+        .filter((j) => j.status === 'settled')
+        .sort((a, b) => (b.settledAtMs || b.createdAtMs) - (a.settledAtMs || a.createdAtMs))
+        .slice(0, 14);
+      dailyJackpotsStore.clear();
+      for (const j of [...openList, ...settledList]) {
+        dailyJackpotsStore.set(j.id, j);
+      }
+      persistDailyJackpots();
+    }
+  }
+
+  ensureDailyJackpots(Date.now());
+  setInterval(() => ensureDailyJackpots(Date.now()), 5000);
+
+  app.get('/api/jackpots/daily', (_req, res) => {
+    const now = Date.now();
+    tickLeagues();
+    ensureDailyJackpots(now);
+    const ordered = [...dailyJackpotsStore.values()].sort((a, b) => {
+      if (a.status !== b.status) return a.status === 'open' ? -1 : 1;
+      if (a.status === 'open') return b.pool - a.pool;
+      return (b.settledAtMs || b.createdAtMs) - (a.settledAtMs || a.createdAtMs);
+    });
+    const enriched = ordered.map((jp) => ({
+      ...jp,
+      matches: jp.matchIds.map((mId, idx) =>
+        buildJackpotMatchView(mId, jp.matchLabels[idx] || `Match ${idx + 1}`, now),
+      ),
+    }));
+    res.json({ jackpots: enriched });
+  });
+
+  app.post('/api/jackpots/resolve-matches', (req, res) => {
+    const matchIds = Array.isArray(req.body?.matchIds)
+      ? (req.body.matchIds as unknown[]).filter((x): x is string => typeof x === 'string').slice(0, 20)
+      : [];
+    const matchLabels = Array.isArray(req.body?.matchLabels)
+      ? (req.body.matchLabels as unknown[]).map((x) => (typeof x === 'string' ? x : ''))
+      : [];
+    const now = Date.now();
+    tickLeagues();
+    const matches = matchIds.map((mId, idx) =>
+      buildJackpotMatchView(mId, matchLabels[idx] || `Match ${idx + 1}`, now),
+    );
+    const results: Record<string, '1' | 'X' | '2'> = {};
+    let allFinished = matches.length > 0;
+    for (const m of matches) {
+      if (m.status === 'finished') {
+        results[m.matchId] = getMatch1X2Winner(m.matchId) ?? '1';
+      } else {
+        allFinished = false;
+      }
+    }
+    res.json({ matches, results, allFinished });
+  });
+
+  app.post('/api/jackpots/add-pool', async (req, res) => {
+    const auth = await verifyUserBearer(req.headers.authorization);
+    if (!auth.ok || !auth.uid) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const jackpotId = typeof req.body?.jackpotId === 'string' ? req.body.jackpotId.trim() : '';
+    const delta = Math.max(0, Math.round(Number(req.body?.delta) || 0));
+    const target = dailyJackpotsStore.get(jackpotId);
+    if (target && target.status === 'open' && delta > 0 && delta <= 100_000_000) {
+      target.pool += delta;
+      persistDailyJackpots();
+    }
+    res.json({ ok: true });
+  });
+
+  app.post('/api/admin/roles/invalidate', async (req, res) => {
+    const adminCheck = await verifyAdminBearer(req.headers.authorization);
+    if (!adminCheck.ok) {
+      res.status(403).json({ error: 'Admin access required.' });
+      return;
+    }
+    const targetUid = typeof req.body?.uid === 'string' ? req.body.uid.trim() : '';
+    if (targetUid) adminRoleCache.delete(targetUid);
+    else adminRoleCache.clear();
+    res.json({ ok: true });
+  });
+
   const isProd = process.env.NODE_ENV === 'production';
   if (!isProd) {
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, hmr: false },
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -4509,9 +5580,17 @@ async function bootstrap() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`VieBet server running on http://0.0.0.0:${PORT}`);
   });
+
+  const gracefulShutdown = () => {
+    server.close(() => {
+      process.exit(0);
+    });
+  };
+  process.on('SIGTERM', gracefulShutdown);
+  process.on('SIGINT', gracefulShutdown);
 }
 
 void bootstrap();

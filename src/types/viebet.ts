@@ -19,6 +19,7 @@ export interface UserAccount {
   termsAccepted: boolean;
   termsVersion: string;
   role: 'user' | 'admin';
+  verified?: boolean;
   photoURL?: string;
   createdAt?: unknown;
   updatedAt?: unknown;
@@ -50,6 +51,7 @@ export interface PlatformPaymentSettings {
   minWithdrawal: number;
   maxWithdrawal: number;
   maxWinAmount: number;
+  maxBetAmount: number;
   blackSystemEnabled: boolean;
   blackSystemPct: number;
   updatedBy?: string;
@@ -90,7 +92,7 @@ export interface WithdrawalRecord {
 export interface TransactionRecord {
   id: string;
   uid: string;
-  type: 'deposit' | 'withdrawal' | 'winning' | 'cashout' | 'bonus' | 'gift';
+  type: 'deposit' | 'withdrawal' | 'winning' | 'cashout' | 'bonus' | 'gift' | 'adjustment';
   amount: number;
   status: 'pending' | 'successful' | 'failed' | 'approved' | 'rejected';
   reference: string;
@@ -158,6 +160,9 @@ export interface BetRecord {
   partialCashoutTotal?: number;
   cashoutCount?: number;
   selections: BetSelectionItem[];
+  previousStatus?: 'pending' | 'won' | 'lost' | 'void' | 'cashed_out';
+  previousPayout?: number;
+  reauditedAt?: unknown;
   createdAt?: unknown;
   settledAt?: unknown;
 }
@@ -236,6 +241,11 @@ export interface JackpotPool {
   matchIds: string[];
   matchLabels: string[];
   results?: Record<string, '1' | 'X' | '2'>;
+  dayStr?: string;
+  sequence?: number;
+  autoCreated?: boolean;
+  endsAt?: number;
+  matches?: PublicMatch[];
   isPublic: boolean;
   createdAt?: unknown;
 }
@@ -269,7 +279,17 @@ export interface NotificationRecord {
   uid: string;
   title: string;
   body: string;
-  kind: 'gift' | 'bet' | 'deposit' | 'referral' | 'system';
+  kind:
+    | 'gift'
+    | 'bet'
+    | 'deposit'
+    | 'withdrawal'
+    | 'referral'
+    | 'jackpot'
+    | 'casino'
+    | 'announcement'
+    | 'account'
+    | 'system';
   read: boolean;
   createdAt?: unknown;
 }

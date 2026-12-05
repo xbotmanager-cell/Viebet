@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Bell, Eye, EyeOff, LogOut, Menu, Moon, Plus, ShieldCheck, Sun, User } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useLanguage } from '../context/LanguageContext';
@@ -9,6 +9,7 @@ interface HeaderProps {
   activeTab: AppTab;
   setActiveTab: (tab: AppTab) => void;
   onOpenWallet: () => void;
+  onOpenMessages: () => void;
   onToggleDrawer: () => void;
   liveCount: number;
 }
@@ -17,6 +18,7 @@ export function Header({
   activeTab,
   setActiveTab,
   onOpenWallet,
+  onOpenMessages,
   onToggleDrawer,
   liveCount,
 }: HeaderProps) {
@@ -28,18 +30,66 @@ export function Header({
     notifications,
     signInWithGoogle,
     signOutUser,
-    markAllNotificationsRead,
     updatePreferences,
   } = useAuth();
   const { resolvedTheme, setPreference } = useTheme();
   const { t } = useLanguage();
   const [balanceHidden, setBalanceHidden] = useState(false);
+  const [bellVisible, setBellVisible] = useState(false);
+  const seenNotifIdsRef = useRef<Set<string>>(new Set());
+  const hideTimerRef = useRef<number | null>(null);
 
   const totalBalance =
     (privateInfo?.cashBalance ?? 0) +
     (privateInfo?.bonusBalance ?? 0) +
     (privateInfo?.giftBalance ?? 0);
   const unreadCount = notifications.filter((n) => !n.read).length;
+
+  useEffect(() => {
+    if (!firebaseUser || !privateInfo) {
+      seenNotifIdsRef.current.clear();
+      if (hideTimerRef.current !== null) {
+        window.clearTimeout(hideTimerRef.current);
+        hideTimerRef.current = null;
+      }
+      setBellVisible(false);
+      return;
+    }
+
+    const unreadNotifs = notifications.filter((n) => !n.read);
+    const hasNewNotif = unreadNotifs.some((n) => !seenNotifIdsRef.current.has(n.id));
+    for (const n of notifications) {
+      seenNotifIdsRef.current.add(n.id);
+    }
+
+    if (unreadCount === 0) {
+      if (hideTimerRef.current !== null) {
+        window.clearTimeout(hideTimerRef.current);
+        hideTimerRef.current = null;
+      }
+      setBellVisible(false);
+      return;
+    }
+
+    if (hasNewNotif) {
+      setBellVisible(true);
+      if (hideTimerRef.current !== null) {
+        window.clearTimeout(hideTimerRef.current);
+      }
+      hideTimerRef.current = window.setTimeout(() => {
+        setBellVisible(false);
+        hideTimerRef.current = null;
+      }, 5000);
+    }
+  }, [firebaseUser, privateInfo, notifications, unreadCount]);
+
+  useEffect(() => {
+    return () => {
+      if (hideTimerRef.current !== null) {
+        window.clearTimeout(hideTimerRef.current);
+      }
+    };
+  }, []);
 
   const navItems: { id: AppTab; label: string }[] = [
     { id: 'sports', label: t('Sports', 'Michezo') },
@@ -147,14 +197,24 @@ export function Header({
                 </button>
               </div>
 
-              {unreadCount > 0 && (
+              {bellVisible && unreadCount > 0 && (
                 <button
                   type="button"
-                  onClick={() => void markAllNotificationsRead()}
-                  className="p-2 rounded-lg bg-[#353B3F] text-[#9CE800] hover:bg-[#41484C] cursor-pointer"
-                  title={`${unreadCount} unread alerts`}
+                  onClick={() => {
+                    setBellVisible(false);
+                    if (hideTimerRef.current !== null) {
+                      window.clearTimeout(hideTimerRef.current);
+                      hideTimerRef.current = null;
+                    }
+                    onOpenMessages();
+                  }}
+                  className="relative p-2 rounded-lg transition-colors cursor-pointer bg-[#353B3F] text-[#9CE800] hover:bg-[#41484C] animate-pulse"
+                  title={`${unreadCount} unread messages`}
                 >
                   <Bell className="w-4 h-4" />
+                  <span className="absolute -top-1 -right-1 flex h-4 min-w-4 items-center justify-center rounded-full bg-[#9CE800] px-1 font-mono text-[9px] font-black text-[#1B2023]">
+                    {unreadCount > 99 ? '99+' : unreadCount}
+                  </span>
                 </button>
               )}
 

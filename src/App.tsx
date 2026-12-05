@@ -49,6 +49,7 @@ function VieBetShell() {
   const [splashVisible, setSplashVisible] = useState(true);
   const [myBetsFilter, setMyBetsFilter] = useState<MyBetsFilter>('active');
   const [selectedBetId, setSelectedBetId] = useState<string | null>(null);
+  const [messagesNonce, setMessagesNonce] = useState(0);
   const [shareModalState, setShareModalState] = useState<{
     bet: BetRecord;
     mode: 'bet' | 'winning';
@@ -87,11 +88,11 @@ function VieBetShell() {
           );
           if (res.ok) {
             const data = (await res.json()) as {
-              ticket?: { selections?: BetSelectionItem[] };
+              ticket?: { selections?: (BetSelectionItem & { currentOdds?: number })[] };
             };
             const sels = data.ticket?.selections;
             if (!cancelled && Array.isArray(sels) && sels.length > 0) {
-              const cleanSelections: BetSelectionItem[] = sels.map((s) => ({
+              const rawClean: BetSelectionItem[] = sels.map((s) => ({
                 matchId: s.matchId,
                 leagueId: s.leagueId,
                 leagueName: s.leagueName,
@@ -101,12 +102,30 @@ function VieBetShell() {
                 marketLabel: s.marketLabel,
                 selectionKey: s.selectionKey,
                 selectionLabel: s.selectionLabel,
-                odds: Number(s.odds) || 1,
+                odds: Number(s.currentOdds ?? s.odds) || 1,
               }));
-              setSelections(cleanSelections);
-              setActiveTab('sports');
-              setMobileSlipOpen(true);
-              window.history.replaceState({}, '', window.location.pathname);
+              let refreshed = rawClean;
+              try {
+                const refRes = await fetch('/api/betslip/refresh-odds', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ selections: rawClean }),
+                });
+                if (refRes.ok) {
+                  const refData = (await refRes.json()) as { selections?: BetSelectionItem[] };
+                  if (Array.isArray(refData.selections) && refData.selections.length > 0) {
+                    refreshed = refData.selections;
+                  }
+                }
+              } catch {
+                // fallback to currentOdds-mapped array
+              }
+              if (!cancelled) {
+                setSelections(refreshed);
+                setActiveTab('sports');
+                setMobileSlipOpen(true);
+                window.history.replaceState({}, '', window.location.pathname);
+              }
             }
           }
         }
@@ -216,6 +235,27 @@ function VieBetShell() {
     setSelectedBetId(null);
     setActiveTab('sports');
     setMobileSlipOpen(true);
+    void (async () => {
+      try {
+        const res = await fetch('/api/betslip/refresh-odds', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ selections: items }),
+        });
+        if (!res.ok) return;
+        const data = (await res.json()) as { selections?: BetSelectionItem[] };
+        if (Array.isArray(data.selections) && data.selections.length > 0) {
+          setSelections(data.selections);
+        }
+      } catch {
+        // ignore network refresh failure
+      }
+    })();
+  }, []);
+
+  const handleOpenMessages = useCallback(() => {
+    setMessagesNonce((n) => n + 1);
+    setActiveTab('account');
   }, []);
 
   const liveCount = matches.filter((m) => m.status === 'live').length;
@@ -235,6 +275,7 @@ function VieBetShell() {
         activeTab={activeTab}
         setActiveTab={setActiveTab}
         onOpenWallet={() => handleOpenWallet('deposit')}
+        onOpenMessages={handleOpenMessages}
         onToggleDrawer={() => {
           if (activeTab !== 'sports' && activeTab !== 'live') {
             setActiveTab('sports');
@@ -295,7 +336,15 @@ function VieBetShell() {
             ) : activeTab === 'crash' ? (
               <CrashView onOpenWallet={() => handleOpenWallet('deposit')} />
             ) : activeTab === 'jackpots' ? (
-              <JackpotsView matches={matches} />
+              <JackpotsView
+                matches={matches}
+                selections={selections}
+                onToggleSelection={handleToggleSelection}
+                onOpenBetslip={() => {
+                  setActiveTab('sports');
+                  setMobileSlipOpen(true);
+                }}
+              />
             ) : activeTab === 'promos' ? (
               <PromosReferralsView onOpenWallet={() => handleOpenWallet('deposit')} />
             ) : activeTab === 'mybets' ? (
@@ -312,6 +361,7 @@ function VieBetShell() {
                 onOpenWallet={handleOpenWallet}
                 onNavigate={setActiveTab}
                 onOpenMyBets={handleOpenMyBets}
+                openMessagesNonce={messagesNonce}
               />
             ) : activeTab === 'terms' || activeTab === 'privacy' ? (
               <LegalDocsView

@@ -27,6 +27,7 @@ export const MAX_DEPOSIT = 2000000;
 export const MIN_WITHDRAWAL = 2000;
 export const MAX_WITHDRAWAL = 2000000;
 export const DEFAULT_MAX_WIN = 50000000;
+export const DEFAULT_MAX_BET = 2000000;
 export const CURRENCY = 'TZS';
 export const ADMIN_EMAIL = 'zbunnymd@gmail.com';
 export const TERMS_VERSION = 'v1.0-simulated';
@@ -41,6 +42,7 @@ export const DEFAULT_PAYMENT_SETTINGS: PlatformPaymentSettings = {
   minWithdrawal: MIN_WITHDRAWAL,
   maxWithdrawal: MAX_WITHDRAWAL,
   maxWinAmount: DEFAULT_MAX_WIN,
+  maxBetAmount: DEFAULT_MAX_BET,
   blackSystemEnabled: false,
   blackSystemPct: 30,
 };
@@ -62,6 +64,9 @@ export function getEffectiveLimits(settings?: Partial<PlatformPaymentSettings> |
   const maxWinAmount = custom
     ? Math.max(1000, Math.round(Number(settings?.maxWinAmount) || DEFAULT_MAX_WIN))
     : DEFAULT_MAX_WIN;
+  const maxBetAmount = custom
+    ? Math.max(100, Math.round(Number(settings?.maxBetAmount) || DEFAULT_MAX_BET))
+    : DEFAULT_MAX_BET;
   return {
     customLimitsEnabled: custom,
     minDeposit,
@@ -69,6 +74,7 @@ export function getEffectiveLimits(settings?: Partial<PlatformPaymentSettings> |
     minWithdrawal,
     maxWithdrawal,
     maxWinAmount,
+    maxBetAmount,
     blackSystemEnabled: Boolean(settings?.blackSystemEnabled),
     blackSystemPct: Math.min(95, Math.max(1, Math.round(Number(settings?.blackSystemPct) || 30))),
   };

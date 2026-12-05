@@ -2,20 +2,24 @@ import React, { useEffect, useState } from 'react';
 import {
   ArrowDownLeft,
   ArrowUpRight,
+  BadgeCheck,
   Bell,
   Check,
-  CheckCircle2,
+  CheckCheck,
   ChevronDown,
   ChevronRight,
   ChevronUp,
   ClipboardList,
   Copy,
   FileText,
+  Gamepad2,
   Gift,
   HelpCircle,
   KeyRound,
   Languages,
   Lock,
+  Mail,
+  Megaphone,
   MessageCircle,
   Monitor,
   Moon,
@@ -23,15 +27,17 @@ import {
   ShieldCheck,
   Smartphone,
   Sun,
+  Trophy,
   User,
   Volume2,
   VolumeX,
+  Wallet,
   X,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useLanguage } from '../context/LanguageContext';
 import { useTheme } from '../context/ThemeContext';
-import type { AppTab, ThemePreference } from '../types/viebet';
+import type { AppTab, NotificationRecord, ThemePreference } from '../types/viebet';
 import { DownloadAppModal } from './DownloadAppModal';
 import type { MyBetsFilter } from './MyBetsView';
 
@@ -39,6 +45,7 @@ interface MyAccountViewProps {
   onOpenWallet: (tab?: 'deposit' | 'withdraw') => void;
   onNavigate: (tab: AppTab) => void;
   onOpenMyBets: (filter: MyBetsFilter) => void;
+  openMessagesNonce?: number;
 }
 
 const FAQS = [
@@ -62,24 +69,34 @@ const FAQS = [
   },
 ];
 
-export function MyAccountView({ onOpenWallet, onNavigate, onOpenMyBets }: MyAccountViewProps) {
+export function MyAccountView({
+  onOpenWallet,
+  onNavigate,
+  onOpenMyBets,
+  openMessagesNonce = 0,
+}: MyAccountViewProps) {
   const {
     firebaseUser,
     account,
     privateInfo,
     userPrefs,
+    notifications,
     isAdmin,
     signInWithGoogle,
     signOutUser,
     updateProfileInfo,
     updatePreferences,
     sendPasswordReset,
+    markNotificationRead,
+    markAllNotificationsRead,
   } = useAuth();
   const { resolvedTheme, preference, setPreference } = useTheme();
   const { lang, setLang, t } = useLanguage();
 
   const [manageExpanded, setManageExpanded] = useState(true);
   const [helpExpanded, setHelpExpanded] = useState(false);
+  const [messagesExpanded, setMessagesExpanded] = useState(openMessagesNonce > 0);
+  const [msgCategory, setMsgCategory] = useState<'all' | 'bets' | 'wallet' | 'admin' | 'gaming'>('all');
   const [activeSettingsPane, setActiveSettingsPane] = useState<
     'none' | 'password' | 'personal' | 'notifications' | 'bonuses' | 'faq' | 'terms' | 'privacy'
   >('none');
@@ -93,6 +110,12 @@ export function MyAccountView({ onOpenWallet, onNavigate, onOpenMyBets }: MyAcco
   const [openFaqIdx, setOpenFaqIdx] = useState<number | null>(0);
   const [signingOut, setSigningOut] = useState(false);
   const [downloadModalOpen, setDownloadModalOpen] = useState(false);
+
+  useEffect(() => {
+    if (openMessagesNonce > 0) {
+      setMessagesExpanded(true);
+    }
+  }, [openMessagesNonce]);
 
   useEffect(() => {
     if (account?.displayName) setEditName(account.displayName);
@@ -234,14 +257,20 @@ export function MyAccountView({ onOpenWallet, onNavigate, onOpenMyBets }: MyAcco
       <section className="rounded-xl border border-zinc-200 bg-white p-4 shadow-sm dark:border-white/10 dark:bg-[#1E2326]">
         <div className="flex items-start justify-between gap-3 border-b border-zinc-200 pb-3.5 dark:border-white/10">
           <div className="min-w-0">
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <span className="font-mono text-sm font-bold text-zinc-900 dark:text-white">
                 {privateInfo.phone || account.displayName}
               </span>
-              {firebaseUser.emailVerified && (
+              {account.verified === true && (
                 <span className="inline-flex items-center gap-0.5 rounded bg-[#9CE800]/20 px-1.5 py-0.5 text-[10px] font-extrabold text-[#497B00] dark:text-[#9CE800]">
-                  <CheckCircle2 className="h-3 w-3" />
+                  <BadgeCheck className="h-3 w-3" />
                   {t('Verified', 'Imethibitishwa')}
+                </span>
+              )}
+              {isAdmin && (
+                <span className="inline-flex items-center gap-0.5 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-extrabold text-amber-600 dark:text-amber-400">
+                  <ShieldCheck className="h-3 w-3" />
+                  Admin
                 </span>
               )}
             </div>
@@ -314,6 +343,190 @@ export function MyAccountView({ onOpenWallet, onNavigate, onOpenMyBets }: MyAcco
           </button>
         </div>
       </section>
+
+      {/* Messages Inbox Card — Every Website Event */}
+      {(() => {
+        const unreadMessages = notifications.filter((n) => !n.read).length;
+        const filteredMessages = notifications.filter((n) => {
+          if (msgCategory === 'all') return true;
+          if (msgCategory === 'bets') return n.kind === 'bet';
+          if (msgCategory === 'wallet') return n.kind === 'deposit' || n.kind === 'withdrawal';
+          if (msgCategory === 'admin') {
+            return (
+              n.kind === 'gift' ||
+              n.kind === 'announcement' ||
+              n.kind === 'account' ||
+              n.kind === 'referral' ||
+              n.kind === 'system'
+            );
+          }
+          if (msgCategory === 'gaming') return n.kind === 'jackpot' || n.kind === 'casino';
+          return true;
+        });
+
+        const getMsgMeta = (kind: NotificationRecord['kind']) => {
+          switch (kind) {
+            case 'bet':
+              return { Icon: ClipboardList, badge: 'BET', cls: 'bg-[#9CE800]/20 text-[#497B00] dark:text-[#9CE800]' };
+            case 'deposit':
+            case 'withdrawal':
+              return { Icon: Wallet, badge: kind === 'deposit' ? 'DEPOSIT' : 'PAYOUT', cls: 'bg-sky-500/15 text-sky-600 dark:text-sky-400' };
+            case 'gift':
+              return { Icon: Gift, badge: 'GIFT', cls: 'bg-amber-500/15 text-amber-600 dark:text-amber-400' };
+            case 'announcement':
+              return { Icon: Megaphone, badge: 'ADMIN', cls: 'bg-purple-500/15 text-purple-600 dark:text-purple-400' };
+            case 'jackpot':
+              return { Icon: Trophy, badge: 'JACKPOT', cls: 'bg-[#9CE800]/20 text-[#497B00] dark:text-[#9CE800]' };
+            case 'casino':
+              return { Icon: Gamepad2, badge: 'CASINO', cls: 'bg-orange-500/15 text-orange-600 dark:text-orange-400' };
+            case 'referral':
+              return { Icon: Gift, badge: 'REFERRAL', cls: 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400' };
+            default:
+              return { Icon: ShieldCheck, badge: 'ACCOUNT', cls: 'bg-zinc-200 text-zinc-700 dark:bg-[#2B3135] dark:text-zinc-300' };
+          }
+        };
+
+        return (
+          <section className="rounded-xl border border-zinc-200 bg-white shadow-sm dark:border-white/10 dark:bg-[#1E2326] overflow-hidden">
+            <button
+              type="button"
+              onClick={() => setMessagesExpanded((v) => !v)}
+              className="flex w-full items-center gap-3 p-3.5 text-left hover:bg-zinc-50 dark:hover:bg-white/[0.03] cursor-pointer"
+            >
+              <div className="relative flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-zinc-300 text-[#497B00] dark:border-white/20 dark:text-[#9CE800]">
+                <Mail className="h-4 w-4" />
+                {unreadMessages > 0 && (
+                  <span className="absolute -top-1 -right-1 flex h-4 min-w-4 items-center justify-center rounded-full bg-[#9CE800] px-1 font-mono text-[9px] font-black text-[#1B2023]">
+                    {unreadMessages > 99 ? '99+' : unreadMessages}
+                  </span>
+                )}
+              </div>
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-2">
+                  <span className="text-sm font-bold text-zinc-900 dark:text-white">
+                    {t('Messages', 'Ujumbe')}
+                  </span>
+                  <span className="font-mono text-[10px] font-bold text-zinc-400">
+                    ({notifications.length})
+                  </span>
+                </div>
+                <div className="truncate text-[11px] text-zinc-500 dark:text-zinc-400">
+                  {notifications[0]?.title
+                    ? `${notifications[0].title} — ${notifications[0].body}`
+                    : t(
+                        'Bet wins, deposits, payouts, gifts & admin announcements.',
+                        'Ushindi wa beti, amana, malipo, zawadi na matangazo ya admin.',
+                      )}
+                </div>
+              </div>
+              <ChevronDown
+                className={`h-4 w-4 text-zinc-400 transition-transform ${
+                  messagesExpanded ? 'rotate-180' : ''
+                }`}
+              />
+            </button>
+
+            {messagesExpanded && (
+              <div className="border-t border-zinc-200 dark:border-white/10 p-3 space-y-2.5 bg-zinc-50/70 dark:bg-[#161A1D]">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-1">
+                    {(
+                      [
+                        { id: 'all', label: t('All', 'Zote') },
+                        { id: 'bets', label: t('Bets', 'Beti') },
+                        { id: 'wallet', label: t('Wallet', 'Pochi') },
+                        { id: 'admin', label: t('Gifts & Admin', 'Zawadi & Admin') },
+                        { id: 'gaming', label: 'Jackpot & Casino' },
+                      ] as const
+                    ).map((cat) => (
+                      <button
+                        key={cat.id}
+                        type="button"
+                        onClick={() => setMsgCategory(cat.id)}
+                        className={`rounded-md px-2 py-1 text-[10px] font-black transition-colors cursor-pointer ${
+                          msgCategory === cat.id
+                            ? 'bg-[#9CE800] text-[#1B2023]'
+                            : 'bg-white text-zinc-600 border border-zinc-200 dark:bg-[#1E2326] dark:text-zinc-400 dark:border-white/10'
+                        }`}
+                      >
+                        {cat.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  {unreadMessages > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => void markAllNotificationsRead()}
+                      className="inline-flex items-center gap-1 text-[11px] font-black text-[#497B00] dark:text-[#9CE800] hover:underline cursor-pointer"
+                    >
+                      <CheckCheck className="h-3.5 w-3.5" />
+                      <span>{t('Mark all read', 'Soma zote')}</span>
+                    </button>
+                  )}
+                </div>
+
+                {filteredMessages.length === 0 ? (
+                  <div className="rounded-lg border border-dashed border-zinc-300 dark:border-white/10 py-6 text-center text-xs text-zinc-500 dark:text-zinc-400">
+                    {t('No messages in this category yet.', 'Hakuna ujumbe katika kipengele hiki bado.')}
+                  </div>
+                ) : (
+                  <div className="max-h-80 overflow-y-auto space-y-2 pr-0.5">
+                    {filteredMessages.slice(0, 60).map((m) => {
+                      const meta = getMsgMeta(m.kind);
+                      const MsgIcon = meta.Icon;
+                      return (
+                        <div
+                          key={m.id}
+                          role="button"
+                          tabIndex={0}
+                          onClick={() => {
+                            if (!m.read) void markNotificationRead(m.id);
+                          }}
+                          onKeyDown={(e) => {
+                            if ((e.key === 'Enter' || e.key === ' ') && !m.read) {
+                              e.preventDefault();
+                              void markNotificationRead(m.id);
+                            }
+                          }}
+                          className={`rounded-lg border p-2.5 text-xs transition cursor-pointer ${
+                            m.read
+                              ? 'border-zinc-200 bg-white dark:border-white/10 dark:bg-[#1E2326]'
+                              : 'border-[#9CE800]/60 bg-[#9CE800]/10 dark:border-[#9CE800]/40 dark:bg-[#9CE800]/10'
+                          }`}
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="flex items-center gap-2 min-w-0">
+                              <MsgIcon className="h-3.5 w-3.5 shrink-0 text-[#497B00] dark:text-[#9CE800]" />
+                              <span className="font-black text-zinc-900 dark:text-white truncate">
+                                {m.title}
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <span className={`rounded px-1.5 py-0.5 text-[9px] font-black uppercase ${meta.cls}`}>
+                                {meta.badge}
+                              </span>
+                              {!m.read && (
+                                <span
+                                  className="h-2 w-2 rounded-full bg-[#9CE800]"
+                                  title="Unread"
+                                />
+                              )}
+                            </div>
+                          </div>
+                          <p className="mt-1 text-[11px] leading-relaxed text-zinc-700 dark:text-zinc-300">
+                            {m.body}
+                          </p>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+          </section>
+        );
+      })()}
 
       {/* Help Card */}
       <section className="rounded-xl border border-zinc-200 bg-white shadow-sm dark:border-white/10 dark:bg-[#1E2326] overflow-hidden">

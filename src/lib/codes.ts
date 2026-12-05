@@ -207,3 +207,62 @@ export function computeBetMetrics(
     systemK: oddsList.length,
   };
 }
+
+export function evaluateBetOutcome(
+  betType: 'single' | 'express' | 'system',
+  stake: number,
+  selections: { odds: number; result?: 'pending' | 'won' | 'lost' | 'void' }[],
+  maxWinAmount?: number,
+): { status: 'won' | 'lost' | 'void'; payout: number } {
+  const cleanStake = Math.max(0, Math.round(stake));
+  const capNet = (rawNet: number) =>
+    maxWinAmount && maxWinAmount > 0 ? Math.min(Math.round(maxWinAmount), rawNet) : rawNet;
+
+  if (betType === 'system' && selections.length >= 3) {
+    const systemK = Math.max(2, selections.length - 1);
+    const combos = buildCombinations(selections, systemK);
+    const comboStake = cleanStake / Math.max(1, combos.length);
+    let sysPayout = 0;
+    let winningCombos = 0;
+    for (const combo of combos) {
+      if (combo.some((l) => l.result === 'lost')) continue;
+      const comboMult = combo.reduce((acc, l) => acc * (l.result === 'void' ? 1 : l.odds), 1);
+      sysPayout += comboStake * comboMult;
+      winningCombos += 1;
+    }
+    if (winningCombos > 0) {
+      return {
+        status: 'won',
+        payout: capNet(computeVatBreakdown(cleanStake, Math.round(sysPayout)).netPayout),
+      };
+    }
+    return { status: 'lost', payout: 0 };
+  }
+
+  let anyLost = false;
+  let effectiveOdds = 1;
+  let wonCount = 0;
+
+  for (const sel of selections) {
+    if (sel.result === 'lost') {
+      anyLost = true;
+    } else if (sel.result === 'won') {
+      effectiveOdds *= sel.odds;
+      wonCount += 1;
+    }
+  }
+
+  if (anyLost) {
+    return { status: 'lost', payout: 0 };
+  }
+  if (wonCount === 0) {
+    return { status: 'void', payout: cleanStake };
+  }
+
+  const winBonusPct = betType === 'express' ? getWinBonusPercent(wonCount) : 0;
+  const grossPayout = Math.round(cleanStake * effectiveOdds * (1 + winBonusPct / 100));
+  return {
+    status: 'won',
+    payout: capNet(computeVatBreakdown(cleanStake, grossPayout).netPayout),
+  };
+}

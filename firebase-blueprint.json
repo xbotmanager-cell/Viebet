@@ -7,6 +7,9 @@
       "properties": {
         "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "whatsapp": { "type": "string", "minLength": 6, "maxLength": 24 },
+        "email": { "type": "string", "maxLength": 120 },
+        "displayName": { "type": "string", "maxLength": 64 },
+        "grantedBy": { "type": "string", "maxLength": 128 },
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "whatsapp", "createdAt"]
@@ -23,6 +26,7 @@
         "termsAccepted": { "type": "boolean" },
         "termsVersion": { "type": "string", "minLength": 1, "maxLength": 32 },
         "role": { "type": "string", "enum": ["user", "admin"] },
+        "verified": { "type": "boolean" },
         "photoURL": { "type": "string", "maxLength": 512 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -115,7 +119,7 @@
       "properties": {
         "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "type": { "type": "string", "enum": ["deposit", "withdrawal", "winning", "cashout", "bonus", "gift"] },
+        "type": { "type": "string", "enum": ["deposit", "withdrawal", "winning", "cashout", "bonus", "gift", "adjustment"] },
         "amount": { "type": "number" },
         "status": { "type": "string", "enum": ["pending", "successful", "failed", "approved", "rejected"] },
         "reference": { "type": "string", "minLength": 1, "maxLength": 128 },
@@ -164,7 +168,10 @@
         "cashedOutAmount": { "type": "number" },
         "partialCashoutTotal": { "type": "number" },
         "cashoutCount": { "type": "number" },
-        "selections": { "type": "array" },
+        "selections": { "type": "array", "description": "Array of up to 60 match selections." },
+        "previousStatus": { "type": "string", "enum": ["pending", "won", "lost", "void", "cashed_out"] },
+        "previousPayout": { "type": "number" },
+        "reauditedAt": { "type": "string", "format": "date-time" },
         "createdAt": { "type": "string", "format": "date-time" },
         "settledAt": { "type": "string", "format": "date-time" },
         "cashedOutAt": { "type": "string", "format": "date-time" }
@@ -186,7 +193,8 @@
         "payout": { "type": "number" },
         "cashedOutAmount": { "type": "number" },
         "partialCashoutTotal": { "type": "number" },
-        "selections": { "type": "array" },
+        "selections": { "type": "array", "description": "Array of up to 60 sanitized ticket selections." },
+        "reauditedAt": { "type": "string", "format": "date-time" },
         "createdAt": { "type": "string", "format": "date-time" },
         "settledAt": { "type": "string", "format": "date-time" }
       },
@@ -240,6 +248,10 @@
         "matchIds": { "type": "array" },
         "matchLabels": { "type": "array" },
         "results": { "type": "object" },
+        "dayStr": { "type": "string", "maxLength": 24 },
+        "sequence": { "type": "number" },
+        "autoCreated": { "type": "boolean" },
+        "endsAt": { "type": "number" },
         "isPublic": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" }
       },
@@ -345,7 +357,7 @@
         "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "title": { "type": "string", "minLength": 1, "maxLength": 100 },
         "body": { "type": "string", "minLength": 1, "maxLength": 400 },
-        "kind": { "type": "string", "enum": ["gift", "bet", "deposit", "referral", "system"] },
+        "kind": { "type": "string", "enum": ["gift", "bet", "deposit", "withdrawal", "referral", "jackpot", "casino", "announcement", "account", "system"] },
         "read": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" }
       },
@@ -376,12 +388,13 @@
         "minWithdrawal": { "type": "number" },
         "maxWithdrawal": { "type": "number" },
         "maxWinAmount": { "type": "number" },
+        "maxBetAmount": { "type": "number" },
         "blackSystemEnabled": { "type": "boolean" },
         "blackSystemPct": { "type": "number" },
         "updatedBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["id", "customLimitsEnabled", "minDeposit", "maxDeposit", "minWithdrawal", "maxWithdrawal", "maxWinAmount", "blackSystemEnabled", "blackSystemPct", "updatedBy", "updatedAt"]
+      "required": ["id", "customLimitsEnabled", "minDeposit", "maxDeposit", "minWithdrawal", "maxWithdrawal", "maxWinAmount", "maxBetAmount", "blackSystemEnabled", "blackSystemPct", "updatedBy", "updatedAt"]
     }
   },
   "firestore": {
