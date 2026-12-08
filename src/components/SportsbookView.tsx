@@ -51,7 +51,7 @@ interface SportsbookViewProps {
   onReplaceSelections: (items: BetSelectionItem[]) => void;
   onRemoveSelection: (matchId: string, marketKey: string, selectionKey: string) => void;
   onClearSlip: () => void;
-  onOpenWallet: () => void;
+  onOpenWallet: (tab?: 'deposit' | 'withdraw') => void;
   onSwitchToCrash: () => void;
   onNavigate?: (tab: AppTab) => void;
   onShareBet?: (bet: BetRecord) => void;

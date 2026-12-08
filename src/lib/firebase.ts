@@ -17,8 +17,11 @@ export const firebaseConfig = {
 } as const;
 
 const app = initializeApp(firebaseConfig);
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
-export const auth = getAuth(app);
+export const primaryApp = app;
+export const primaryDb = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+export const primaryAuth = getAuth(app);
+export const db = primaryDb;
+export const auth = primaryAuth;
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
 
@@ -32,6 +35,7 @@ export const CURRENCY = 'TZS';
 export const ADMIN_EMAIL = 'zbunnymd@gmail.com';
 export const TERMS_VERSION = 'v1.0-simulated';
 export const REFERRAL_REWARD_AMOUNT = 5000;
+export const BALANCE_PAUSE_THRESHOLD = 100_000_000;
 export const MALIPOPAY_URL = 'https://app.malipopay.co.tz/pay/payviebet';
 
 export const DEFAULT_PAYMENT_SETTINGS: PlatformPaymentSettings = {
@@ -45,6 +49,8 @@ export const DEFAULT_PAYMENT_SETTINGS: PlatformPaymentSettings = {
   maxBetAmount: DEFAULT_MAX_BET,
   blackSystemEnabled: false,
   blackSystemPct: 30,
+  predictorPublic: true,
+  balancePauseThreshold: BALANCE_PAUSE_THRESHOLD,
 };
 
 export function getEffectiveLimits(settings?: Partial<PlatformPaymentSettings> | null) {
@@ -67,6 +73,9 @@ export function getEffectiveLimits(settings?: Partial<PlatformPaymentSettings> |
   const maxBetAmount = custom
     ? Math.max(100, Math.round(Number(settings?.maxBetAmount) || DEFAULT_MAX_BET))
     : DEFAULT_MAX_BET;
+  const balancePauseThreshold = Number.isFinite(Number(settings?.balancePauseThreshold))
+    ? Math.max(100_000, Math.round(Number(settings?.balancePauseThreshold)))
+    : BALANCE_PAUSE_THRESHOLD;
   return {
     customLimitsEnabled: custom,
     minDeposit,
@@ -77,6 +86,8 @@ export function getEffectiveLimits(settings?: Partial<PlatformPaymentSettings> |
     maxBetAmount,
     blackSystemEnabled: Boolean(settings?.blackSystemEnabled),
     blackSystemPct: Math.min(95, Math.max(1, Math.round(Number(settings?.blackSystemPct) || 30))),
+    predictorPublic: settings?.predictorPublic !== false,
+    balancePauseThreshold,
   };
 }
 
@@ -117,12 +128,42 @@ export interface FirestoreErrorInfo {
   };
 }
 
-export function handleFirestoreError(
+export const FIRESTORE_UPGRADE_URL = `https://console.firebase.google.com/project/${firebaseConfig.projectId}/firestore/databases/${firebaseConfig.firestoreDatabaseId}/data?openUpgradeDialog=true`;
+
+export function isFirestoreQuotaError(error: unknown): boolean {
+  const msg = error instanceof Error ? error.message : String(error ?? '');
+  const code =
+    typeof error === 'object' && error !== null && 'code' in error
+      ? String((error as { code?: unknown }).code)
+      : '';
+  return (
+    code === 'resource-exhausted' ||
+    msg.toLowerCase().includes('quota exceeded') ||
+    msg.toLowerCase().includes('quota limit exceeded') ||
+    msg.toLowerCase().includes('free daily read units') ||
+    msg.toLowerCase().includes('free daily write units')
+  );
+}
+
+export function isFirestorePermissionError(error: unknown): boolean {
+  const msg = error instanceof Error ? error.message : String(error ?? '');
+  const code =
+    typeof error === 'object' && error !== null && 'code' in error
+      ? String((error as { code?: unknown }).code)
+      : '';
+  return (
+    code === 'permission-denied' ||
+    msg.toLowerCase().includes('missing or insufficient permissions') ||
+    msg.toLowerCase().includes('permission_denied')
+  );
+}
+
+export function buildFirestoreErrorInfo(
   error: unknown,
   operationType: OperationType,
   path: string | null,
-): never {
-  const errInfo: FirestoreErrorInfo = {
+): FirestoreErrorInfo {
+  return {
     error: error instanceof Error ? error.message : String(error),
     authInfo: {
       userId: auth.currentUser?.uid,
@@ -139,6 +180,14 @@ export function handleFirestoreError(
     operationType,
     path,
   };
+}
+
+export function handleFirestoreError(
+  error: unknown,
+  operationType: OperationType,
+  path: string | null,
+): never {
+  const errInfo = buildFirestoreErrorInfo(error, operationType, path);
   console.error('Firestore Error:', JSON.stringify(errInfo));
   throw new Error(JSON.stringify(errInfo));
 }

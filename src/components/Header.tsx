@@ -27,6 +27,7 @@ export function Header({
     account,
     privateInfo,
     isAdmin,
+    effectiveLimits,
     notifications,
     signInWithGoogle,
     signOutUser,
@@ -101,6 +102,9 @@ export function Header({
     { id: 'jackpots', label: 'Jackpots' },
     { id: 'mybets', label: t('My Bets', 'Beti Zangu') },
     { id: 'promos', label: t('Refer & Bonus', 'Alika & Bonasi') },
+    ...(effectiveLimits.predictorPublic || isAdmin
+      ? [{ id: 'predictor' as AppTab, label: 'Predictor' }]
+      : []),
     ...(isAdmin ? [{ id: 'admin' as AppTab, label: 'Admin' }] : []),
   ];
 

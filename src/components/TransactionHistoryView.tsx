@@ -51,7 +51,9 @@ function formatTxDate(tx: TransactionRecord): string {
   return 'Recent';
 }
 
-export const TransactionHistoryView: React.FC<{ onOpenWallet?: () => void }> = ({ onOpenWallet }) => {
+export const TransactionHistoryView: React.FC<{ onOpenWallet?: (tab?: 'deposit' | 'withdraw') => void }> = ({
+  onOpenWallet,
+}) => {
   const { firebaseUser, transactions, deposits, withdrawals, signInWithGoogle } = useAuth();
   const [filter, setFilter] = useState<TxFilter>('all');
   const [selected, setSelected] = useState<TransactionRecord | null>(null);
@@ -238,8 +240,8 @@ export const TransactionHistoryView: React.FC<{ onOpenWallet?: () => void }> = (
         {onOpenWallet && (
           <button
             type="button"
-            onClick={onOpenWallet}
-            className="rounded-xl bg-[#9CE800] px-4 py-2 text-xs font-black text-black hover:brightness-105"
+            onClick={() => onOpenWallet('deposit')}
+            className="rounded-xl bg-[#9CE800] px-4 py-2 text-xs font-black text-black hover:brightness-105 cursor-pointer"
           >
             Deposit via Malipo PayWay
           </button>

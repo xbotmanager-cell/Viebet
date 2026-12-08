@@ -48,7 +48,11 @@ type LobbyFilter =
 
 const FAV_STORAGE_KEY = 'viebet_casino_favorites_v2';
 
-export function CrashView({ onOpenWallet }: { onOpenWallet: () => void }) {
+export function CrashView({
+  onOpenWallet,
+}: {
+  onOpenWallet: (tab?: 'deposit' | 'withdraw') => void;
+}) {
   const [selectedGame, setSelectedGame] = useState<CasinoGameId | null>(null);
   const [lobbyFilter, setLobbyFilter] = useState<LobbyFilter>('Home');
   const [onlyFavorites, setOnlyFavorites] = useState(false);
@@ -338,7 +342,7 @@ export function CrashView({ onOpenWallet }: { onOpenWallet: () => void }) {
               isFavorite={favorites.includes('heads-tails')}
               onToggleFavorite={() => toggleFavorite('heads-tails')}
               onCloseGame={() => setSelectedGame(null)}
-              onOpenWallet={onOpenWallet}
+              onOpenWallet={() => onOpenWallet('deposit')}
             />
           </div>
         ) : selectedGame === 'slot777' ? (
@@ -346,112 +350,112 @@ export function CrashView({ onOpenWallet }: { onOpenWallet: () => void }) {
             isFavorite={favorites.includes('slot777')}
             onToggleFavorite={() => toggleFavorite('slot777')}
             onCloseGame={() => setSelectedGame(null)}
-            onOpenWallet={onOpenWallet}
+            onOpenWallet={() => onOpenWallet('deposit')}
           />
         ) : selectedGame === 'wheel' ? (
           <WheelOfLuckGame
             isFavorite={favorites.includes('wheel')}
             onToggleFavorite={() => toggleFavorite('wheel')}
             onCloseGame={() => setSelectedGame(null)}
-            onOpenWallet={onOpenWallet}
+            onOpenWallet={() => onOpenWallet('deposit')}
           />
         ) : selectedGame === 'mines' ? (
           <PawaHeroMinesGame
             isFavorite={favorites.includes('mines')}
             onToggleFavorite={() => toggleFavorite('mines')}
             onCloseGame={() => setSelectedGame(null)}
-            onOpenWallet={onOpenWallet}
+            onOpenWallet={() => onOpenWallet('deposit')}
           />
         ) : selectedGame === 'dice' ? (
           <GoldenDiceGame
             isFavorite={favorites.includes('dice')}
             onToggleFavorite={() => toggleFavorite('dice')}
             onCloseGame={() => setSelectedGame(null)}
-            onOpenWallet={onOpenWallet}
+            onOpenWallet={() => onOpenWallet('deposit')}
           />
         ) : selectedGame === 'roulette' ? (
           <RouletteGame
             isFavorite={favorites.includes('roulette')}
             onToggleFavorite={() => toggleFavorite('roulette')}
             onCloseGame={() => setSelectedGame(null)}
-            onOpenWallet={onOpenWallet}
+            onOpenWallet={() => onOpenWallet('deposit')}
           />
         ) : selectedGame === 'blackjack' ? (
           <BlackjackGame
             isFavorite={favorites.includes('blackjack')}
             onToggleFavorite={() => toggleFavorite('blackjack')}
             onCloseGame={() => setSelectedGame(null)}
-            onOpenWallet={onOpenWallet}
+            onOpenWallet={() => onOpenWallet('deposit')}
           />
         ) : selectedGame === 'baccarat' ? (
           <BaccaratGame
             isFavorite={favorites.includes('baccarat')}
             onToggleFavorite={() => toggleFavorite('baccarat')}
             onCloseGame={() => setSelectedGame(null)}
-            onOpenWallet={onOpenWallet}
+            onOpenWallet={() => onOpenWallet('deposit')}
           />
         ) : selectedGame === 'poker' ? (
           <VideoPokerGame
             isFavorite={favorites.includes('poker')}
             onToggleFavorite={() => toggleFavorite('poker')}
             onCloseGame={() => setSelectedGame(null)}
-            onOpenWallet={onOpenWallet}
+            onOpenWallet={() => onOpenWallet('deposit')}
           />
         ) : selectedGame === 'hilo' ? (
           <HiLoGame
             isFavorite={favorites.includes('hilo')}
             onToggleFavorite={() => toggleFavorite('hilo')}
             onCloseGame={() => setSelectedGame(null)}
-            onOpenWallet={onOpenWallet}
+            onOpenWallet={() => onOpenWallet('deposit')}
           />
         ) : selectedGame === 'plinko' ? (
           <PlinkoGame
             isFavorite={favorites.includes('plinko')}
             onToggleFavorite={() => toggleFavorite('plinko')}
             onCloseGame={() => setSelectedGame(null)}
-            onOpenWallet={onOpenWallet}
+            onOpenWallet={() => onOpenWallet('deposit')}
           />
         ) : selectedGame === 'tower' ? (
           <DragonTowerGame
             isFavorite={favorites.includes('tower')}
             onToggleFavorite={() => toggleFavorite('tower')}
             onCloseGame={() => setSelectedGame(null)}
-            onOpenWallet={onOpenWallet}
+            onOpenWallet={() => onOpenWallet('deposit')}
           />
         ) : selectedGame === 'keno' ? (
           <KenoGame
             isFavorite={favorites.includes('keno')}
             onToggleFavorite={() => toggleFavorite('keno')}
             onCloseGame={() => setSelectedGame(null)}
-            onOpenWallet={onOpenWallet}
+            onOpenWallet={() => onOpenWallet('deposit')}
           />
         ) : selectedGame === 'scratch' ? (
           <ScratchCardGame
             isFavorite={favorites.includes('scratch')}
             onToggleFavorite={() => toggleFavorite('scratch')}
             onCloseGame={() => setSelectedGame(null)}
-            onOpenWallet={onOpenWallet}
+            onOpenWallet={() => onOpenWallet('deposit')}
           />
         ) : selectedGame === 'penalty' ? (
           <PenaltyShootoutGame
             isFavorite={favorites.includes('penalty')}
             onToggleFavorite={() => toggleFavorite('penalty')}
             onCloseGame={() => setSelectedGame(null)}
-            onOpenWallet={onOpenWallet}
+            onOpenWallet={() => onOpenWallet('deposit')}
           />
         ) : selectedGame === 'limbo' ? (
           <LimboGame
             isFavorite={favorites.includes('limbo')}
             onToggleFavorite={() => toggleFavorite('limbo')}
             onCloseGame={() => setSelectedGame(null)}
-            onOpenWallet={onOpenWallet}
+            onOpenWallet={() => onOpenWallet('deposit')}
           />
         ) : selectedGame === 'sicbo' ? (
           <SicBoGame
             isFavorite={favorites.includes('sicbo')}
             onToggleFavorite={() => toggleFavorite('sicbo')}
             onCloseGame={() => setSelectedGame(null)}
-            onOpenWallet={onOpenWallet}
+            onOpenWallet={() => onOpenWallet('deposit')}
           />
         ) : selectedGame === 'jetx' ||
           selectedGame === 'air-ace' ||
@@ -464,7 +468,7 @@ export function CrashView({ onOpenWallet }: { onOpenWallet: () => void }) {
             isFavorite={favorites.includes(selectedGame)}
             onToggleFavorite={() => toggleFavorite(selectedGame)}
             onCloseGame={() => setSelectedGame(null)}
-            onOpenWallet={onOpenWallet}
+            onOpenWallet={() => onOpenWallet('deposit')}
           />
         ) : (
           <FlightInstantGame
@@ -474,7 +478,7 @@ export function CrashView({ onOpenWallet }: { onOpenWallet: () => void }) {
             isFavorite={favorites.includes(selectedGame)}
             onToggleFavorite={() => toggleFavorite(selectedGame)}
             onCloseGame={() => setSelectedGame(null)}
-            onOpenWallet={onOpenWallet}
+            onOpenWallet={() => onOpenWallet('deposit')}
           />
         )}
       </div>

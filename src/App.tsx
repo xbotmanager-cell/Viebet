@@ -11,6 +11,7 @@ import { LegalDocsView } from './components/LegalDocsView';
 import { MobileBottomBar } from './components/MobileBottomBar';
 import { MyAccountView } from './components/MyAccountView';
 import { MyBetsView, type MyBetsFilter } from './components/MyBetsView';
+import { PredictorWebsiteView } from './components/PredictorWebsiteView';
 import { PromosReferralsView } from './components/PromosReferralsView';
 import { RegistrationModal } from './components/RegistrationModal';
 import { ShareTicketModal } from './components/ShareTicketModal';
@@ -34,8 +35,22 @@ import type {
 } from './types/viebet';
 
 function VieBetShell() {
-  const { firebaseUser, bets, authError, clearAuthError, settlePendingBets } = useAuth();
-  const [activeTab, setActiveTab] = useState<AppTab>('sports');
+  const {
+    firebaseUser,
+    bets,
+    authError,
+    clearAuthError,
+    settlePendingBets,
+  } = useAuth();
+  const [activeTab, setActiveTab] = useState<AppTab>(() => {
+    if (typeof window !== 'undefined') {
+      const sp = new URLSearchParams(window.location.search);
+      if (window.location.pathname === '/predictor' || sp.get('page') === 'predictor') {
+        return 'predictor';
+      }
+    }
+    return 'sports';
+  });
   const [walletOpen, setWalletOpen] = useState(false);
   const [walletInitialTab, setWalletInitialTab] = useState<'deposit' | 'withdraw'>('deposit');
   const [drawerOpen, setDrawerOpen] = useState(false);
@@ -267,6 +282,19 @@ function VieBetShell() {
   const slipBonusPct = getWinBonusPercent(selections.length);
   const slipBonusAmount = (slipTotalOdds * slipBonusPct) / 100;
 
+  if (activeTab === 'predictor') {
+    return (
+      <PredictorWebsiteView
+        onExitToSite={() => {
+          if (window.location.pathname === '/predictor') {
+            window.history.replaceState({}, '', '/');
+          }
+          setActiveTab('sports');
+        }}
+      />
+    );
+  }
+
   return (
     <div className="min-h-screen bg-[#F4F5F0] text-[#252A2D] dark:bg-[#0D1012] dark:text-white flex flex-col pb-24 lg:pb-0 transition-colors">
       <SplashScreen visible={splashVisible && leagues.length === 0} />
@@ -322,7 +350,7 @@ function VieBetShell() {
                 onReplaceSelections={(items) => setSelections(items)}
                 onRemoveSelection={handleRemoveSelection}
                 onClearSlip={() => setSelections([])}
-                onOpenWallet={() => handleOpenWallet('deposit')}
+                onOpenWallet={handleOpenWallet}
                 onSwitchToCrash={() => setActiveTab('crash')}
                 onNavigate={setActiveTab}
                 onShareBet={(bet) => setShareModalState({ bet, mode: 'bet' })}
@@ -334,12 +362,13 @@ function VieBetShell() {
                 onCloseMobileSlip={() => setMobileSlipOpen(false)}
               />
             ) : activeTab === 'crash' ? (
-              <CrashView onOpenWallet={() => handleOpenWallet('deposit')} />
+              <CrashView onOpenWallet={handleOpenWallet} />
             ) : activeTab === 'jackpots' ? (
               <JackpotsView
                 matches={matches}
                 selections={selections}
                 onToggleSelection={handleToggleSelection}
+                onOpenWallet={handleOpenWallet}
                 onOpenBetslip={() => {
                   setActiveTab('sports');
                   setMobileSlipOpen(true);
@@ -369,7 +398,10 @@ function VieBetShell() {
                 onBack={() => setActiveTab('sports')}
               />
             ) : (
-              <AdminView upcomingMatches={matches} />
+              <AdminView
+                upcomingMatches={matches}
+                onOpenPredictor={() => setActiveTab('predictor')}
+              />
             )}
           </motion.div>
         </AnimatePresence>

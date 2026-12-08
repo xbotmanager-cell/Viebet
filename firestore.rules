@@ -56,7 +56,7 @@ service cloud.firestore {
 
     function isValidUserPrivateInfo(data) {
       return data.keys().hasAll(['uid', 'email', 'phone', 'cashBalance', 'bonusBalance', 'giftBalance', 'wageringRequired', 'wageringProgress', 'firstDepositClaimed', 'totalDeposited', 'totalWon', 'referralEarnings', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['uid', 'email', 'phone', 'cashBalance', 'bonusBalance', 'giftBalance', 'wageringRequired', 'wageringProgress', 'firstDepositClaimed', 'totalDeposited', 'totalWon', 'referralEarnings', 'blackSystemCredit', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'phone', 'cashBalance', 'bonusBalance', 'giftBalance', 'wageringRequired', 'wageringProgress', 'firstDepositClaimed', 'totalDeposited', 'totalWon', 'referralEarnings', 'blackSystemCredit', 'bettingPaused', 'highBalanceExempted', 'lastDepositUnpausedAt', 'createdAt', 'updatedAt'])
         && isValidId(data.uid)
         && data.email is string && data.email.size() >= 3 && data.email.size() <= 120
         && data.phone is string && data.phone.size() >= 6 && data.phone.size() <= 24 && data.phone.matches('^[+0-9\\s\\-]{6,24}$')
@@ -69,7 +69,10 @@ service cloud.firestore {
         && data.totalDeposited is number && data.totalDeposited >= 0
         && data.totalWon is number && data.totalWon >= 0
         && data.referralEarnings is number && data.referralEarnings >= 0
-        && (!('blackSystemCredit' in data) || (data.blackSystemCredit is number && data.blackSystemCredit >= 0));
+        && (!('blackSystemCredit' in data) || (data.blackSystemCredit is number && data.blackSystemCredit >= 0))
+        && (!('bettingPaused' in data) || data.bettingPaused is bool)
+        && (!('highBalanceExempted' in data) || data.highBalanceExempted is bool)
+        && (!('lastDepositUnpausedAt' in data) || (data.lastDepositUnpausedAt is number && data.lastDepositUnpausedAt >= 0));
     }
 
     function isValidUserPreferences(data) {
@@ -328,7 +331,7 @@ service cloud.firestore {
 
     function isValidPlatformSettings(data) {
       return data.keys().hasAll(['id', 'customLimitsEnabled', 'minDeposit', 'maxDeposit', 'minWithdrawal', 'maxWithdrawal', 'maxWinAmount', 'maxBetAmount', 'blackSystemEnabled', 'blackSystemPct', 'updatedBy', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'customLimitsEnabled', 'minDeposit', 'maxDeposit', 'minWithdrawal', 'maxWithdrawal', 'maxWinAmount', 'maxBetAmount', 'blackSystemEnabled', 'blackSystemPct', 'updatedBy', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'customLimitsEnabled', 'minDeposit', 'maxDeposit', 'minWithdrawal', 'maxWithdrawal', 'maxWinAmount', 'maxBetAmount', 'blackSystemEnabled', 'blackSystemPct', 'predictorPublic', 'balancePauseThreshold', 'updatedBy', 'updatedAt'])
         && isValidId(data.id)
         && data.customLimitsEnabled is bool
         && data.minDeposit is number && data.minDeposit >= 100 && data.minDeposit <= 1000000000
@@ -339,6 +342,8 @@ service cloud.firestore {
         && data.maxBetAmount is number && data.maxBetAmount >= 100 && data.maxBetAmount <= 1000000000
         && data.blackSystemEnabled is bool
         && data.blackSystemPct is number && data.blackSystemPct >= 1 && data.blackSystemPct <= 95
+        && (!('predictorPublic' in data) || data.predictorPublic is bool)
+        && (!('balancePauseThreshold' in data) || (data.balancePauseThreshold is number && data.balancePauseThreshold >= 100000 && data.balancePauseThreshold <= 10000000000))
         && isValidId(data.updatedBy);
     }
 
@@ -430,10 +435,11 @@ service cloud.firestore {
               && incoming().createdAt == existing().createdAt
               && incoming().updatedAt == request.time
               && (
-                (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['giftBalance', 'updatedAt']) && incoming().giftBalance >= existing().giftBalance) ||
-                (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['cashBalance', 'updatedAt']) && incoming().cashBalance >= 0) ||
-                (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['cashBalance', 'totalWon', 'updatedAt']) && incoming().cashBalance >= existing().cashBalance && incoming().totalWon >= existing().totalWon) ||
-                (isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['phone', 'cashBalance', 'bonusBalance', 'giftBalance', 'wageringRequired', 'wageringProgress', 'firstDepositClaimed', 'totalDeposited', 'totalWon', 'referralEarnings', 'blackSystemCredit', 'updatedAt']))
+                (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['giftBalance', 'bettingPaused', 'updatedAt']) && incoming().giftBalance >= existing().giftBalance) ||
+                (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['cashBalance', 'bettingPaused', 'updatedAt']) && incoming().cashBalance >= 0) ||
+                (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['cashBalance', 'totalWon', 'bettingPaused', 'updatedAt']) && incoming().cashBalance >= existing().cashBalance && incoming().totalWon >= existing().totalWon) ||
+                (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['bettingPaused', 'highBalanceExempted', 'updatedAt'])) ||
+                (isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['phone', 'cashBalance', 'bonusBalance', 'giftBalance', 'wageringRequired', 'wageringProgress', 'firstDepositClaimed', 'totalDeposited', 'totalWon', 'referralEarnings', 'blackSystemCredit', 'bettingPaused', 'highBalanceExempted', 'lastDepositUnpausedAt', 'updatedAt']))
               )) ||
             (docId == 'prefs'
               && isOwner(userId)

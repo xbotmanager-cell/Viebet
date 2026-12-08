@@ -22,7 +22,7 @@ interface BetslipPanelProps {
   onRemoveSelection: (matchId: string, marketKey: string, selectionKey: string) => void;
   onReplaceSelections: (items: BetSelectionItem[]) => void;
   onClearSlip: () => void;
-  onOpenWallet: () => void;
+  onOpenWallet: (tab?: 'deposit' | 'withdraw') => void;
   onShareBet?: (bet: BetRecord) => void;
   onOpenMyBets?: () => void;
   onViewPlacedBet?: (bet: BetRecord) => void;
@@ -165,6 +165,8 @@ export function BetslipPanel({
     privateInfo,
     bets,
     effectiveLimits,
+    isBettingPausedByBalance,
+    balancePauseReason,
     signInWithGoogle,
     placeSportsBet,
     settlePendingBets,
@@ -623,7 +625,7 @@ export function BetslipPanel({
           {privateInfo ? (
             <button
               type="button"
-              onClick={onOpenWallet}
+              onClick={() => onOpenWallet('deposit')}
               className="font-mono text-xs font-black text-white hover:text-[#9CE800] cursor-pointer"
             >
               TSH {availBalance.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
@@ -1065,7 +1067,7 @@ export function BetslipPanel({
                     {privateInfo && availBalance < numStake && (
                       <button
                         type="button"
-                        onClick={onOpenWallet}
+                        onClick={() => onOpenWallet('deposit')}
                         className="font-bold text-[#9CE800] hover:underline cursor-pointer"
                       >
                         {t('Deposit funds', 'Weka pesa')}
@@ -1177,7 +1179,7 @@ export function BetslipPanel({
                     {!msg.ok && privateInfo && availBalance < numStake && (
                       <button
                         type="button"
-                        onClick={onOpenWallet}
+                        onClick={() => onOpenWallet('deposit')}
                         className="w-full rounded-lg bg-[#9CE800] py-2 text-[11px] font-black uppercase text-[#1B2023] hover:brightness-105 cursor-pointer"
                       >
                         {t('DEPOSIT NOW VIA MALIPO PAYWAY', 'WEKA PESA SASA (MALIPO PAYWAY)')}
@@ -1192,6 +1194,24 @@ export function BetslipPanel({
                         {t('REMOVE UNAVAILABLE MATCHES', 'ONDOA MECHI ZILIZOKAMILIKA')}
                       </button>
                     )}
+                  </div>
+                )}
+
+                {isBettingPausedByBalance && (
+                  <div className="rounded-xl border border-amber-400/50 bg-amber-500/15 p-3 space-y-2 text-xs">
+                    <div className="font-black text-amber-300">
+                      Betting Paused — Balance Limit Reached
+                    </div>
+                    <p className="text-[11px] leading-relaxed text-amber-100/90">
+                      {balancePauseReason}
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => onOpenWallet('withdraw')}
+                      className="w-full rounded-lg bg-[#9CE800] py-2 text-[11px] font-black uppercase text-[#1B2023] hover:brightness-105 cursor-pointer"
+                    >
+                      Withdraw to Resume Betting
+                    </button>
                   </div>
                 )}
 
@@ -1215,14 +1235,16 @@ export function BetslipPanel({
                 ) : (
                   <button
                     type="button"
-                    disabled={busy}
+                    disabled={busy || isBettingPausedByBalance}
                     onClick={() => void handleOpenConfirm()}
                     className="w-full rounded-xl bg-[#9CE800] py-3.5 text-xs font-black uppercase tracking-wider text-[#1B2023] hover:brightness-105 active:scale-[0.99] disabled:opacity-50 cursor-pointer shadow-sm"
                   >
                     {firebaseUser
-                      ? numStake > 0
-                        ? `${t('PLACE BET', 'WEKA BETI')} · TSH ${numStake.toLocaleString()}`
-                        : t('PLACE BET', 'WEKA BETI')
+                      ? isBettingPausedByBalance
+                        ? 'BETTING PAUSED — WITHDRAW TO RESUME'
+                        : numStake > 0
+                          ? `${t('PLACE BET', 'WEKA BETI')} · TSH ${numStake.toLocaleString()}`
+                          : t('PLACE BET', 'WEKA BETI')
                       : t('LOGIN TO PLACE BET', 'INGIA KUWEKA BETI')}
                   </button>
                 )}

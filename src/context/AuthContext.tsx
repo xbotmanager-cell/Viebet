@@ -12,6 +12,7 @@ import {
   doc,
   getDoc,
   getDocs,
+  limit,
   onSnapshot,
   query,
   runTransaction,
@@ -23,6 +24,7 @@ import {
 } from 'firebase/firestore';
 import {
   ADMIN_EMAIL,
+  BALANCE_PAUSE_THRESHOLD,
   DEFAULT_PAYMENT_SETTINGS,
   MAX_DEPOSIT,
   OperationType,
@@ -30,11 +32,29 @@ import {
   TERMS_VERSION,
   VALIDATION_LIMITS,
   auth,
-  db,
+  buildFirestoreErrorInfo,
   getEffectiveLimits,
   googleProvider,
   handleFirestoreError,
+  isFirestorePermissionError,
+  isFirestoreQuotaError,
 } from '../lib/firebase';
+import {
+  getActiveDb,
+  getActiveDbMode,
+  getDualDbStatus,
+  isMirrorFallbackActive,
+  loadAndInitSecondaryFirebase,
+  mirrorDocOps,
+  reportDbQuotaExceeded,
+  reportSecondaryPermissionDenied,
+  sendMirrorOpsToServer,
+  signInSecondaryWithGoogle,
+  subscribeDualDbState,
+  syncUserScopeBetweenDatabases,
+  type DbMode,
+  type DualDbStatus,
+} from '../lib/dualDb';
 import {
   computeBetMetrics,
   evaluateBetOutcome,
@@ -122,6 +142,11 @@ interface AuthContextValue {
   notifications: NotificationRecord[];
   paymentSettings: PlatformPaymentSettings;
   effectiveLimits: ReturnType<typeof getEffectiveLimits>;
+  isBettingPausedByBalance: boolean;
+  balancePauseReason: string | null;
+  dualDbStatus: DualDbStatus;
+  activeDbMode: DbMode;
+  signInSecondaryDb: () => Promise<void>;
   authError: string | null;
   clearAuthError: () => void;
   signInWithGoogle: () => Promise<void>;
@@ -214,6 +239,16 @@ interface AuthContextValue {
     matches: { matchId: string; label: string }[],
   ) => Promise<void>;
   settleJackpotPool: (jackpot: JackpotPool, results: Record<string, '1' | 'X' | '2'>) => Promise<void>;
+  setPredictorVisibility: (predictorPublic: boolean) => Promise<void>;
+  setUserBettingPause: (params: {
+    targetUid: string;
+    paused: boolean;
+    exempt?: boolean;
+    reason?: string;
+  }) => Promise<void>;
+  bulkHandleHighBalanceUsers: (
+    mode: 'pause_all' | 'exempt_all',
+  ) => Promise<{ scanned: number; updated: number }>;
 }
 
 const DEFAULT_PREFS: UserPreferences = {
@@ -261,12 +296,73 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [hasAdminDoc, setHasAdminDoc] = useState(false);
   const [paymentSettings, setPaymentSettings] = useState<PlatformPaymentSettings>(DEFAULT_PAYMENT_SETTINGS);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [dualDbStatus, setDualDbStatus] = useState<DualDbStatus>(() => getDualDbStatus());
+  const activeDbMode = dualDbStatus.activeMode;
+
+  useEffect(() => {
+    const unsub = subscribeDualDbState(() => {
+      setDualDbStatus(getDualDbStatus());
+    });
+    void loadAndInitSecondaryFirebase().then((status) => {
+      setDualDbStatus(status);
+    });
+    return unsub;
+  }, []);
 
   const claimingDepositsRef = useRef(new Set<string>());
   const autoAuditedIdsRef = useRef(new Set<string>());
   const reauditInFlightRef = useRef(false);
   const settlingJackpotEntriesRef = useRef(new Set<string>());
   const effectiveLimits = getEffectiveLimits(paymentSettings);
+  const balancePauseThreshold = effectiveLimits.balancePauseThreshold || BALANCE_PAUSE_THRESHOLD;
+  const currentTotalBalance =
+    (privateInfo?.cashBalance ?? 0) +
+    (privateInfo?.bonusBalance ?? 0) +
+    (privateInfo?.giftBalance ?? 0);
+  const isBettingPausedByBalance = Boolean(
+    privateInfo &&
+      !privateInfo.highBalanceExempted &&
+      (privateInfo.bettingPaused === true || currentTotalBalance > balancePauseThreshold),
+  );
+  const balancePauseReason = isBettingPausedByBalance
+    ? `Betting is paused because your balance is TSh ${currentTotalBalance.toLocaleString()} (exceeds TSh ${balancePauseThreshold.toLocaleString()}). Withdraw funds to reduce your balance to or below TSh ${balancePauseThreshold.toLocaleString()} to resume betting. Depositing will NOT unlock betting.`
+    : null;
+
+  useEffect(() => {
+    if (!firebaseUser || !privateInfo) return;
+    if (privateInfo.bettingPaused === true && currentTotalBalance <= balancePauseThreshold) {
+      const patch = {
+        bettingPaused: false,
+        updatedAt: serverTimestamp(),
+      };
+      setPrivateInfo((prev) => (prev ? { ...prev, bettingPaused: false } : prev));
+      if (!isMirrorFallbackActive()) {
+        const db = getActiveDb();
+        void updateDoc(doc(db, 'users', firebaseUser.uid, 'private', 'info'), patch).catch(
+          () => undefined,
+        );
+      }
+      void mirrorDocOps([
+        {
+          type: 'update',
+          segments: ['users', firebaseUser.uid, 'private', 'info'],
+          data: patch,
+        },
+      ]);
+    }
+  }, [firebaseUser, privateInfo, currentTotalBalance, balancePauseThreshold]);
+
+  const handleSilentlyOnDbFallback = useCallback((err: unknown): boolean => {
+    if (isFirestoreQuotaError(err)) {
+      reportDbQuotaExceeded(getActiveDbMode());
+      return true;
+    }
+    if (isFirestorePermissionError(err) && getActiveDbMode() === 'secondary') {
+      reportSecondaryPermissionDenied();
+      return true;
+    }
+    return false;
+  }, []);
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
@@ -338,10 +434,31 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (params.detail?.trim()) {
         payload.detail = params.detail.trim().slice(0, 240);
       }
-      try {
-        await setDoc(doc(db, 'transactions', txId), payload);
-      } catch {
-        // non-blocking ledger log
+      const db = getActiveDb();
+      if (!isMirrorFallbackActive()) {
+        try {
+          await setDoc(doc(db, 'transactions', txId), payload);
+        } catch {
+          // non-blocking ledger log
+        }
+      }
+      void mirrorDocOps([
+        { type: 'set', segments: ['transactions', txId], data: payload, merge: true },
+      ]);
+      if (auth.currentUser?.uid === params.uid) {
+        const localTx: TransactionRecord = {
+          id: txId,
+          uid: params.uid,
+          type: params.type,
+          amount: Math.max(0, Math.round(params.amount)),
+          status: params.status,
+          reference: params.reference.slice(0, 128),
+          provider: params.provider.slice(0, 64),
+          title: params.title.slice(0, 120),
+          ...(params.detail?.trim() ? { detail: params.detail.trim().slice(0, 240) } : {}),
+          createdAt: Date.now(),
+        };
+        setTransactions((prev) => [localTx, ...prev.filter((t) => t.id !== txId)].slice(0, 60));
       }
       return txId;
     },
@@ -356,36 +473,152 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       kind: NotificationRecord['kind'];
     }) => {
       const notifId = makeId('ntf');
-      try {
-        await setDoc(doc(db, 'notifications', notifId), {
+      const db = getActiveDb();
+      const payload = {
+        id: notifId,
+        uid: params.uid,
+        title: params.title.trim().slice(0, 100) || 'Account Notification',
+        body: params.body.trim().slice(0, 400) || 'Event recorded on your VieBet account.',
+        kind: params.kind,
+        read: false,
+        createdAt: serverTimestamp(),
+      };
+      if (!isMirrorFallbackActive()) {
+        try {
+          await setDoc(doc(db, 'notifications', notifId), payload);
+        } catch {
+          // non-blocking message delivery
+        }
+      }
+      void mirrorDocOps([
+        { type: 'set', segments: ['notifications', notifId], data: payload, merge: true },
+      ]);
+      if (auth.currentUser?.uid === params.uid) {
+        const localNotif: NotificationRecord = {
           id: notifId,
           uid: params.uid,
-          title: params.title.trim().slice(0, 100) || 'Account Notification',
-          body: params.body.trim().slice(0, 400) || 'Event recorded on your VieBet account.',
+          title: payload.title,
+          body: payload.body,
           kind: params.kind,
           read: false,
-          createdAt: serverTimestamp(),
-        });
-      } catch {
-        // non-blocking message delivery
+          createdAt: Date.now(),
+        };
+        setNotifications((prev) => [localNotif, ...prev.filter((n) => n.id !== notifId)].slice(0, 40));
       }
     },
     [],
   );
 
-  // Public jackpots listener + Daily Auto-Created Jackpots sync
+  const hydrateFromServerMirror = useCallback(
+    async (uid: string) => {
+      try {
+        const token = await getAuthToken();
+        if (!token) {
+          setProfileChecked(true);
+          return;
+        }
+        const res = await fetch('/api/db/mirror/user-state', {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (!res.ok) {
+          setProfileChecked(true);
+          return;
+        }
+        const data = (await res.json()) as {
+          account?: UserAccount | null;
+          privateInfo?: UserPrivateInfo | null;
+          prefs?: UserPreferences | null;
+          hasAdminDoc?: boolean;
+          paymentSettings?: Partial<PlatformPaymentSettings> | null;
+          bets?: BetRecord[];
+          deposits?: DepositRecord[];
+          withdrawals?: WithdrawalRecord[];
+          transactions?: TransactionRecord[];
+          crashBets?: CrashBetRecord[];
+          coinFlips?: CoinFlipBetRecord[];
+          referrals?: ReferralRecord[];
+          jackpotEntries?: JackpotEntryRecord[];
+          notifications?: NotificationRecord[];
+          jackpots?: JackpotPool[];
+        };
+        if (auth.currentUser?.uid !== uid) return;
+        if (data.account) setAccount(data.account);
+        if (data.privateInfo) setPrivateInfo(data.privateInfo);
+        if (data.prefs) {
+          setUserPrefs(data.prefs);
+          if (data.prefs.theme === 'light' || data.prefs.theme === 'dark' || data.prefs.theme === 'system') {
+            setThemePref(data.prefs.theme);
+          }
+          setSoundEnabled(Boolean(data.prefs.soundEnabled));
+        }
+        if (typeof data.hasAdminDoc === 'boolean') setHasAdminDoc(data.hasAdminDoc);
+        if (data.paymentSettings) {
+          setPaymentSettings((prev) => ({ ...prev, ...data.paymentSettings, id: 'payments' }));
+        }
+        if (Array.isArray(data.bets)) {
+          setBets([...data.bets].sort((a, b) => String(b.id).localeCompare(String(a.id))));
+        }
+        if (Array.isArray(data.deposits)) {
+          setDeposits([...data.deposits].sort((a, b) => String(b.id).localeCompare(String(a.id))));
+        }
+        if (Array.isArray(data.withdrawals)) {
+          setWithdrawals([...data.withdrawals].sort((a, b) => String(b.id).localeCompare(String(a.id))));
+        }
+        if (Array.isArray(data.transactions)) {
+          setTransactions([...data.transactions].sort((a, b) => String(b.id).localeCompare(String(a.id))));
+        }
+        if (Array.isArray(data.crashBets)) {
+          setCrashBets(
+            [...data.crashBets].sort(
+              (a, b) => b.roundId - a.roundId || String(b.id).localeCompare(String(a.id)),
+            ),
+          );
+        }
+        if (Array.isArray(data.coinFlips)) {
+          setCoinFlips([...data.coinFlips].sort((a, b) => String(b.id).localeCompare(String(a.id))));
+        }
+        if (Array.isArray(data.referrals)) setReferrals(data.referrals);
+        if (Array.isArray(data.jackpotEntries)) setJackpotEntries(data.jackpotEntries);
+        if (Array.isArray(data.notifications)) {
+          setNotifications([...data.notifications].sort((a, b) => String(b.id).localeCompare(String(a.id))));
+        }
+        if (Array.isArray(data.jackpots) && data.jackpots.length > 0) {
+          setFirestoreJackpots((prev) => (prev.length > 0 ? prev : data.jackpots!));
+        }
+        setAuthError(null);
+      } catch {
+        // silent fallback
+      } finally {
+        setProfileChecked(true);
+      }
+    },
+    [getAuthToken, setThemePref, setSoundEnabled],
+  );
+
+  // Public jackpots listener + Daily Auto-Created Jackpots sync (silent failover on quota/permission)
   useEffect(() => {
-    const q = query(collection(db, 'jackpots'), where('isPublic', '==', true));
+    if (isMirrorFallbackActive()) return;
+    const db = getActiveDb();
+    const q = query(collection(db, 'jackpots'), where('isPublic', '==', true), limit(50));
     const unsub = onSnapshot(
       q,
       (snap) => {
         const rows = snap.docs.map((d) => d.data() as JackpotPool);
         setFirestoreJackpots(rows);
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'jackpots'),
+      (err) => {
+        if (isFirestoreQuotaError(err)) {
+          reportDbQuotaExceeded(activeDbMode);
+          return;
+        }
+        if (activeDbMode === 'secondary' && isFirestorePermissionError(err)) {
+          reportSecondaryPermissionDenied();
+          return;
+        }
+      },
     );
     return () => unsub();
-  }, []);
+  }, [activeDbMode]);
 
   useEffect(() => {
     let active = true;
@@ -455,6 +688,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       })
       .catch(() => undefined);
 
+    const db = getActiveDb();
     const unsub = onSnapshot(
       doc(db, 'platform_settings', 'payments'),
       (snap) => {
@@ -471,22 +705,61 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       },
     );
     return () => unsub();
-  }, []);
+  }, [activeDbMode]);
 
-  // Authenticated user data listeners
+  // Authenticated user data listeners (primitive uid dep + bounded queries + quota-safe callbacks + auto failover)
+  const currentUid = firebaseUser?.uid ?? null;
   useEffect(() => {
-    if (!authReady || !firebaseUser) return;
-    const uid = firebaseUser.uid;
+    if (!authReady || !currentUid) return;
+    const uid = currentUid;
+    if (isMirrorFallbackActive()) {
+      void hydrateFromServerMirror(uid);
+      return;
+    }
+
+    const db = getActiveDb();
     const unsubs: (() => void)[] = [];
+    let mirrorHydrated = false;
+    const triggerMirrorHydrate = () => {
+      if (mirrorHydrated) return;
+      mirrorHydrated = true;
+      void hydrateFromServerMirror(uid);
+    };
+
+    const onListenerError = (err: unknown, op: OperationType, path: string) => {
+      if (isFirestoreQuotaError(err)) {
+        reportDbQuotaExceeded(activeDbMode);
+        setAuthError(null);
+        triggerMirrorHydrate();
+        return;
+      }
+      if (isFirestorePermissionError(err)) {
+        if (activeDbMode === 'secondary') {
+          reportSecondaryPermissionDenied();
+        }
+        setAuthError(null);
+        triggerMirrorHydrate();
+        return;
+      }
+      console.error(
+        'Firestore listener fallback:',
+        JSON.stringify(buildFirestoreErrorInfo(err, op, path)),
+      );
+      triggerMirrorHydrate();
+    };
 
     unsubs.push(
       onSnapshot(
         doc(db, 'users', uid),
         (snap) => {
-          setAccount(snap.exists() ? (snap.data() as UserAccount) : null);
-          setProfileChecked(true);
+          if (snap.exists()) {
+            setAccount(snap.data() as UserAccount);
+            setProfileChecked(true);
+          } else {
+            triggerMirrorHydrate();
+          }
         },
-        (err) => handleFirestoreError(err, OperationType.GET, `users/${uid}`),
+        (err) => onListenerError(err, OperationType.GET, `users/${uid}`),
       ),
     );
 
@@ -507,7 +780,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         doc(db, 'users', uid, 'private', 'info'),
         (snap) => {
           if (!snap.exists()) {
-            setPrivateInfo(null);
+            triggerMirrorHydrate();
             return;
           }
           const data = snap.data() as UserPrivateInfo;
@@ -522,18 +795,25 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
               giftBalance: 0,
               wageringRequired: 0,
             });
-            void updateDoc(doc(db, 'users', uid, 'private', 'info'), {
+            const patch = {
               cashBalance: unified,
               bonusBalance: 0,
               giftBalance: 0,
               wageringRequired: 0,
               updatedAt: serverTimestamp(),
-            }).catch(() => undefined);
+            };
+            void updateDoc(doc(db, 'users', uid, 'private', 'info'), patch)
+              .then(() =>
+                mirrorDocOps([
+                  { type: 'update', segments: ['users', uid, 'private', 'info'], data: patch },
+                ]),
+              )
+              .catch(() => undefined);
           } else {
             setPrivateInfo(data);
           }
         },
-        (err) => handleFirestoreError(err, OperationType.GET, `users/${uid}/private/info`),
+        (err) => onListenerError(err, OperationType.GET, `users/${uid}/private/info`),
       ),
     );
 
@@ -557,116 +837,184 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
     unsubs.push(
       onSnapshot(
-        query(collection(db, 'bets'), where('uid', '==', uid)),
+        query(collection(db, 'bets'), where('uid', '==', uid), limit(60)),
         (snap) => {
           const list = snap.docs.map((d) => d.data() as BetRecord);
           list.sort((a, b) => String(b.id).localeCompare(String(a.id)));
           setBets(list);
         },
-        (err) => handleFirestoreError(err, OperationType.LIST, 'bets'),
+        (err) => onListenerError(err, OperationType.LIST, 'bets'),
       ),
     );
 
     unsubs.push(
       onSnapshot(
-        query(collection(db, 'deposits'), where('uid', '==', uid)),
+        query(collection(db, 'deposits'), where('uid', '==', uid), limit(40)),
         (snap) => {
           const list = snap.docs.map((d) => d.data() as DepositRecord);
           list.sort((a, b) => String(b.id).localeCompare(String(a.id)));
           setDeposits(list);
         },
-        (err) => handleFirestoreError(err, OperationType.LIST, 'deposits'),
+        (err) => onListenerError(err, OperationType.LIST, 'deposits'),
       ),
     );
 
     unsubs.push(
       onSnapshot(
-        query(collection(db, 'withdrawals'), where('uid', '==', uid)),
+        query(collection(db, 'withdrawals'), where('uid', '==', uid), limit(40)),
         (snap) => {
           const list = snap.docs.map((d) => d.data() as WithdrawalRecord);
           list.sort((a, b) => String(b.id).localeCompare(String(a.id)));
           setWithdrawals(list);
         },
-        (err) => handleFirestoreError(err, OperationType.LIST, 'withdrawals'),
+        (err) => onListenerError(err, OperationType.LIST, 'withdrawals'),
       ),
     );
 
     unsubs.push(
       onSnapshot(
-        query(collection(db, 'transactions'), where('uid', '==', uid)),
+        query(collection(db, 'transactions'), where('uid', '==', uid), limit(60)),
         (snap) => {
           const list = snap.docs.map((d) => d.data() as TransactionRecord);
           list.sort((a, b) => String(b.id).localeCompare(String(a.id)));
           setTransactions(list);
         },
-        (err) => handleFirestoreError(err, OperationType.LIST, 'transactions'),
+        (err) => onListenerError(err, OperationType.LIST, 'transactions'),
       ),
     );
 
     unsubs.push(
       onSnapshot(
-        query(collection(db, 'crash_bets'), where('uid', '==', uid)),
+        query(collection(db, 'crash_bets'), where('uid', '==', uid), limit(40)),
         (snap) => {
           const list = snap.docs.map((d) => d.data() as CrashBetRecord);
           list.sort((a, b) => b.roundId - a.roundId || String(b.id).localeCompare(String(a.id)));
           setCrashBets(list);
         },
-        (err) => handleFirestoreError(err, OperationType.LIST, 'crash_bets'),
+        (err) => onListenerError(err, OperationType.LIST, 'crash_bets'),
       ),
     );
 
     unsubs.push(
       onSnapshot(
-        query(collection(db, 'coin_flips'), where('uid', '==', uid)),
+        query(collection(db, 'coin_flips'), where('uid', '==', uid), limit(40)),
         (snap) => {
           const list = snap.docs.map((d) => d.data() as CoinFlipBetRecord);
           list.sort((a, b) => String(b.id).localeCompare(String(a.id)));
           setCoinFlips(list);
         },
-        (err) => handleFirestoreError(err, OperationType.LIST, 'coin_flips'),
+        (err) => onListenerError(err, OperationType.LIST, 'coin_flips'),
       ),
     );
 
     unsubs.push(
       onSnapshot(
-        query(collection(db, 'referrals'), where('referrerUid', '==', uid)),
+        query(collection(db, 'referrals'), where('referrerUid', '==', uid), limit(40)),
         (snap) => {
           setReferrals(snap.docs.map((d) => d.data() as ReferralRecord));
         },
-        (err) => handleFirestoreError(err, OperationType.LIST, 'referrals'),
+        (err) => onListenerError(err, OperationType.LIST, 'referrals'),
       ),
     );
 
     unsubs.push(
       onSnapshot(
-        query(collection(db, 'jackpot_entries'), where('uid', '==', uid)),
+        query(collection(db, 'jackpot_entries'), where('uid', '==', uid), limit(40)),
         (snap) => {
           setJackpotEntries(snap.docs.map((d) => d.data() as JackpotEntryRecord));
         },
-        (err) => handleFirestoreError(err, OperationType.LIST, 'jackpot_entries'),
+        (err) => onListenerError(err, OperationType.LIST, 'jackpot_entries'),
       ),
     );
 
     unsubs.push(
       onSnapshot(
-        query(collection(db, 'notifications'), where('uid', '==', uid)),
+        query(collection(db, 'notifications'), where('uid', '==', uid), limit(40)),
         (snap) => {
           const list = snap.docs.map((d) => d.data() as NotificationRecord);
           list.sort((a, b) => String(b.id).localeCompare(String(a.id)));
           setNotifications(list);
         },
-        (err) => handleFirestoreError(err, OperationType.LIST, 'notifications'),
+        (err) => onListenerError(err, OperationType.LIST, 'notifications'),
       ),
     );
 
     return () => unsubs.forEach((fn) => fn());
-  }, [authReady, firebaseUser, setThemePref, setSoundEnabled]);
+  }, [authReady, currentUid, activeDbMode, setThemePref, setSoundEnabled, hydrateFromServerMirror]);
+
+  // Keep server-side authenticated mirror warm whenever user data changes on Firestore
+  useEffect(() => {
+    if (!authReady || !currentUid || (!account && !privateInfo)) return;
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        const token = await getAuthToken();
+        if (!token) return;
+        await fetch('/api/db/mirror/sync-snapshot', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({
+            account,
+            privateInfo,
+            prefs: userPrefs,
+            bets: bets.slice(0, 60),
+            deposits: deposits.slice(0, 40),
+            withdrawals: withdrawals.slice(0, 40),
+            transactions: transactions.slice(0, 60),
+            crashBets: crashBets.slice(0, 40),
+            coinFlips: coinFlips.slice(0, 40),
+            jackpotEntries: jackpotEntries.slice(0, 40),
+            notifications: notifications.slice(0, 40),
+          }),
+        }).catch(() => undefined);
+      })();
+    }, 900);
+    return () => window.clearTimeout(timer);
+  }, [
+    authReady,
+    currentUid,
+    account,
+    privateInfo,
+    userPrefs,
+    bets,
+    deposits,
+    withdrawals,
+    transactions,
+    crashBets,
+    coinFlips,
+    jackpotEntries,
+    notifications,
+    getAuthToken,
+  ]);
 
   const isAdmin = Boolean(
     firebaseUser?.emailVerified &&
       (firebaseUser.email === ADMIN_EMAIL || hasAdminDoc),
   );
   const needsOnboarding = Boolean(firebaseUser && profileChecked && (!account || !privateInfo));
+
+  // Automatic quota-safe background sync between Database #1 and Backup Database #2
+  useEffect(() => {
+    if (!authReady || !currentUid) return;
+    if (!dualDbStatus.connected || !dualDbStatus.authSignedIn) return;
+    if (dualDbStatus.primaryQuotaExceededToday || dualDbStatus.secondaryQuotaExceededToday) return;
+    const direction =
+      activeDbMode === 'primary' ? 'primary_to_secondary' : 'secondary_to_primary';
+    void syncUserScopeBetweenDatabases(currentUid, direction, {
+      includeAdminAll: isAdmin,
+    });
+  }, [
+    authReady,
+    currentUid,
+    isAdmin,
+    dualDbStatus.connected,
+    dualDbStatus.authSignedIn,
+    dualDbStatus.primaryQuotaExceededToday,
+    dualDbStatus.secondaryQuotaExceededToday,
+    activeDbMode,
+  ]);
 
   const clearAuthError = useCallback(() => setAuthError(null), []);
 
@@ -688,6 +1036,22 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       throw err;
     }
   }, []);
+
+  const signInSecondaryDb = useCallback(async () => {
+    setAuthError(null);
+    await signInSecondaryWithGoogle();
+    if (auth.currentUser?.uid) {
+      const direction =
+        getActiveDbMode() === 'primary' ? 'primary_to_secondary' : 'secondary_to_primary';
+      void syncUserScopeBetweenDatabases(auth.currentUser.uid, direction, {
+        force: true,
+        includeAdminAll: Boolean(
+          auth.currentUser.emailVerified &&
+            (auth.currentUser.email === ADMIN_EMAIL || hasAdminDoc),
+        ),
+      });
+    }
+  }, [hasAdminDoc]);
 
   const signOutUser = useCallback(async () => {
     setAuthError(null);
@@ -723,20 +1087,48 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       const myRefCode = generateReferralCode(uid);
       const cleanInputRef = referralCodeInput?.trim().toUpperCase() || '';
 
+      const db = getActiveDb();
+      const useMirrorOnly = isMirrorFallbackActive();
       let referrerUid = '';
       let matchedRefCode = '';
       if (cleanInputRef && cleanInputRef !== myRefCode) {
-        try {
-          const refSnap = await getDoc(doc(db, 'referral_codes', cleanInputRef));
-          if (refSnap.exists()) {
-            const refData = refSnap.data() as { ownerUid: string; code: string };
-            if (refData.ownerUid !== uid) {
-              referrerUid = refData.ownerUid;
-              matchedRefCode = refData.code;
+        let lookedUp = false;
+        if (!useMirrorOnly) {
+          try {
+            const refSnap = await getDoc(doc(db, 'referral_codes', cleanInputRef));
+            lookedUp = true;
+            if (refSnap.exists()) {
+              const refData = refSnap.data() as { ownerUid: string; code: string };
+              if (refData.ownerUid !== uid) {
+                referrerUid = refData.ownerUid;
+                matchedRefCode = refData.code;
+              }
+            }
+          } catch (err) {
+            if (isFirestoreQuotaError(err)) reportDbQuotaExceeded(getActiveDbMode());
+            else if (getActiveDbMode() === 'secondary' && isFirestorePermissionError(err)) {
+              reportSecondaryPermissionDenied();
             }
           }
-        } catch (err) {
-          handleFirestoreError(err, OperationType.GET, `referral_codes/${cleanInputRef}`);
+        }
+        if (!lookedUp) {
+          const token = await getAuthToken();
+          if (token) {
+            const rRes = await fetch(
+              `/api/db/mirror/referral-code/${encodeURIComponent(cleanInputRef)}`,
+              { headers: { Authorization: `Bearer ${token}` } },
+            ).catch(() => null);
+            if (rRes?.ok) {
+              const rJson = (await rRes.json()) as {
+                found?: boolean;
+                data?: { ownerUid: string; code: string };
+              };
+              if (rJson.found && rJson.data && rJson.data.ownerUid !== uid) {
+                referrerUid = rJson.data.ownerUid;
+                matchedRefCode = rJson.data.code;
+              }
+            }
+          }
         }
       }
 
@@ -757,14 +1149,173 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         userPayload.referredBy = matchedRefCode;
       }
 
-      try {
-        await setDoc(doc(db, 'users', uid), userPayload);
-      } catch (err) {
-        handleFirestoreError(err, OperationType.CREATE, `users/${uid}`);
+      const mirrorOps: { type: 'set'; segments: string[]; data: Record<string, unknown>; merge?: boolean }[] = [];
+      let resolvedAccount: UserAccount | null = null;
+      let resolvedPriv: UserPrivateInfo | null = null;
+
+      let shouldWriteFirestore = !isMirrorFallbackActive();
+      if (shouldWriteFirestore) {
+        try {
+          const existingUser = await getDoc(doc(db, 'users', uid));
+          if (existingUser.exists()) {
+            const curAcc = existingUser.data() as UserAccount;
+            resolvedAccount = curAcc;
+            if (curAcc.displayName !== cleanName) {
+              const patch = { displayName: cleanName, updatedAt: serverTimestamp() };
+              await updateDoc(doc(db, 'users', uid), patch).catch(() => undefined);
+              resolvedAccount = { ...curAcc, displayName: cleanName };
+            }
+            mirrorOps.push({
+              type: 'set',
+              segments: ['users', uid],
+              data: { ...curAcc, displayName: resolvedAccount.displayName, updatedAt: serverTimestamp() },
+              merge: true,
+            });
+          } else {
+            await setDoc(doc(db, 'users', uid), userPayload);
+            mirrorOps.push({ type: 'set', segments: ['users', uid], data: userPayload, merge: true });
+          }
+        } catch (err) {
+          if (isFirestoreQuotaError(err)) {
+            reportDbQuotaExceeded(getActiveDbMode());
+            shouldWriteFirestore = false;
+            mirrorOps.push({ type: 'set', segments: ['users', uid], data: userPayload, merge: true });
+          } else if (isFirestorePermissionError(err)) {
+            if (getActiveDbMode() === 'secondary') {
+              reportSecondaryPermissionDenied();
+            }
+            shouldWriteFirestore = false;
+            mirrorOps.push({ type: 'set', segments: ['users', uid], data: userPayload, merge: true });
+          } else {
+            handleFirestoreError(err, OperationType.CREATE, `users/${uid}`);
+          }
+        }
+      } else {
+        mirrorOps.push({ type: 'set', segments: ['users', uid], data: userPayload, merge: true });
       }
 
-      try {
-        await setDoc(doc(db, 'users', uid, 'private', 'info'), {
+      const privPayload = {
+        uid,
+        email: (firebaseUser.email || 'user@viebet.app').slice(0, 120),
+        phone: cleanPhone,
+        cashBalance: 0,
+        bonusBalance: 0,
+        giftBalance: 0,
+        wageringRequired: 0,
+        wageringProgress: 0,
+        firstDepositClaimed: false,
+        totalDeposited: 0,
+        totalWon: 0,
+        referralEarnings: 0,
+        blackSystemCredit: 0,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+
+      if (shouldWriteFirestore) {
+        try {
+          const existingPriv = await getDoc(doc(db, 'users', uid, 'private', 'info'));
+          if (existingPriv.exists()) {
+            const curPriv = existingPriv.data() as UserPrivateInfo;
+            resolvedPriv = curPriv;
+            mirrorOps.push({
+              type: 'set',
+              segments: ['users', uid, 'private', 'info'],
+              data: curPriv as unknown as Record<string, unknown>,
+              merge: true,
+            });
+          } else {
+            await setDoc(doc(db, 'users', uid, 'private', 'info'), privPayload);
+            mirrorOps.push({ type: 'set', segments: ['users', uid, 'private', 'info'], data: privPayload, merge: true });
+          }
+        } catch (err) {
+          if (isFirestoreQuotaError(err)) {
+            reportDbQuotaExceeded(getActiveDbMode());
+            shouldWriteFirestore = false;
+            mirrorOps.push({ type: 'set', segments: ['users', uid, 'private', 'info'], data: privPayload, merge: true });
+          } else if (isFirestorePermissionError(err)) {
+            if (getActiveDbMode() === 'secondary') {
+              reportSecondaryPermissionDenied();
+            }
+            shouldWriteFirestore = false;
+            mirrorOps.push({ type: 'set', segments: ['users', uid, 'private', 'info'], data: privPayload, merge: true });
+          } else {
+            handleFirestoreError(err, OperationType.CREATE, `users/${uid}/private/info`);
+          }
+        }
+      } else {
+        mirrorOps.push({ type: 'set', segments: ['users', uid, 'private', 'info'], data: privPayload, merge: true });
+      }
+
+      const prefsPayload = {
+        uid,
+        ...DEFAULT_PREFS,
+        updatedAt: serverTimestamp(),
+      };
+      if (shouldWriteFirestore) {
+        try {
+          await setDoc(doc(db, 'users', uid, 'private', 'prefs'), prefsPayload);
+        } catch {
+          // optional
+        }
+      }
+      mirrorOps.push({ type: 'set', segments: ['users', uid, 'private', 'prefs'], data: prefsPayload, merge: true });
+
+      const refCodePayload = {
+        code: myRefCode,
+        ownerUid: uid,
+        ownerName: cleanName,
+        isPublic: true,
+        createdAt: serverTimestamp(),
+      };
+      if (shouldWriteFirestore) {
+        try {
+          await setDoc(doc(db, 'referral_codes', myRefCode), refCodePayload);
+        } catch {
+          // Ignore duplicate referral code
+        }
+      }
+      mirrorOps.push({ type: 'set', segments: ['referral_codes', myRefCode], data: refCodePayload, merge: true });
+
+      if (referrerUid && matchedRefCode) {
+        const refId = makeId('ref');
+        const refPayload = {
+          id: refId,
+          referrerUid,
+          referrerCode: matchedRefCode,
+          referredUid: uid,
+          referredName: cleanName,
+          status: 'pending',
+          rewardAmount: REFERRAL_REWARD_AMOUNT,
+          createdAt: serverTimestamp(),
+        };
+        if (shouldWriteFirestore) {
+          try {
+            await setDoc(doc(db, 'referrals', refId), refPayload);
+          } catch {
+            // saved in mirror below
+          }
+        }
+        mirrorOps.push({ type: 'set', segments: ['referrals', refId], data: refPayload, merge: true });
+      }
+
+      await sendMirrorOpsToServer(mirrorOps);
+      void mirrorDocOps(mirrorOps);
+
+      setAccount(
+        resolvedAccount ?? {
+          uid,
+          displayName: cleanName,
+          referralCode: myRefCode,
+          ...(matchedRefCode ? { referredBy: matchedRefCode } : {}),
+          ...(firebaseUser.photoURL ? { photoURL: firebaseUser.photoURL.slice(0, 512) } : {}),
+          termsAccepted: true,
+          termsVersion: TERMS_VERSION,
+          role: 'user',
+        },
+      );
+      setPrivateInfo(
+        resolvedPriv ?? {
           uid,
           email: (firebaseUser.email || 'user@viebet.app').slice(0, 120),
           phone: cleanPhone,
@@ -778,52 +1329,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           totalWon: 0,
           referralEarnings: 0,
           blackSystemCredit: 0,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      } catch (err) {
-        handleFirestoreError(err, OperationType.CREATE, `users/${uid}/private/info`);
-      }
-
-      try {
-        await setDoc(doc(db, 'users', uid, 'private', 'prefs'), {
-          uid,
-          ...DEFAULT_PREFS,
-          updatedAt: serverTimestamp(),
-        });
-      } catch {
-        // optional
-      }
-
-      try {
-        await setDoc(doc(db, 'referral_codes', myRefCode), {
-          code: myRefCode,
-          ownerUid: uid,
-          ownerName: cleanName,
-          isPublic: true,
-          createdAt: serverTimestamp(),
-        });
-      } catch {
-        // Ignore duplicate referral code
-      }
-
-      if (referrerUid && matchedRefCode) {
-        const refId = makeId('ref');
-        try {
-          await setDoc(doc(db, 'referrals', refId), {
-            id: refId,
-            referrerUid,
-            referrerCode: matchedRefCode,
-            referredUid: uid,
-            referredName: cleanName,
-            status: 'pending',
-            rewardAmount: REFERRAL_REWARD_AMOUNT,
-            createdAt: serverTimestamp(),
-          });
-        } catch (err) {
-          handleFirestoreError(err, OperationType.CREATE, `referrals/${refId}`);
-        }
-      }
+        },
+      );
+      setProfileChecked(true);
 
       await sendUserMessage({
         uid,
@@ -832,7 +1340,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         kind: 'account',
       });
     },
-    [firebaseUser, sendUserMessage],
+    [firebaseUser, getAuthToken, sendUserMessage],
   );
 
   // Malipo PayWay Only Deposit Initiation — NEVER credits balance without verified backend callback
@@ -890,23 +1398,50 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }
 
       const bonusPreview = getFirstDepositBonus(cleanAmount, privateInfo.firstDepositClaimed);
-      try {
-        await setDoc(doc(db, 'deposits', depId), {
+      const db = getActiveDb();
+      const depPayload = {
+        id: depId,
+        uid: firebaseUser.uid,
+        amount: cleanAmount,
+        method: 'Malipo PayWay',
+        phone: cleanPhone,
+        txRef: initData.txRef,
+        bonusGranted: bonusPreview,
+        status: 'pending',
+        creditClaimed: false,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+      if (!isMirrorFallbackActive()) {
+        try {
+          await setDoc(doc(db, 'deposits', depId), depPayload);
+        } catch (err) {
+          if (isFirestoreQuotaError(err)) reportDbQuotaExceeded(getActiveDbMode());
+          else if (getActiveDbMode() === 'secondary' && isFirestorePermissionError(err)) {
+            reportSecondaryPermissionDenied();
+          } else {
+            handleFirestoreError(err, OperationType.CREATE, `deposits/${depId}`);
+          }
+        }
+      }
+      void mirrorDocOps([
+        { type: 'set', segments: ['deposits', depId], data: depPayload, merge: true },
+      ]);
+      setDeposits((prev) => [
+        {
           id: depId,
           uid: firebaseUser.uid,
           amount: cleanAmount,
           method: 'Malipo PayWay',
           phone: cleanPhone,
-          txRef: initData.txRef,
+          txRef: initData.txRef!,
           bonusGranted: bonusPreview,
           status: 'pending',
           creditClaimed: false,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      } catch (err) {
-        handleFirestoreError(err, OperationType.CREATE, `deposits/${depId}`);
-      }
+          createdAt: Date.now(),
+        },
+        ...prev,
+      ]);
 
       await writeTransaction({
         uid: firebaseUser.uid,
@@ -980,12 +1515,24 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         creditProof?: string;
       };
 
+      const db = getActiveDb();
       if (data.status === 'failed' && deposit.status === 'pending') {
-        await updateDoc(doc(db, 'deposits', deposit.id), {
+        const failPatch = {
           status: 'failed',
           failureReason: data.failureReason || 'Payment failed or expired.',
           updatedAt: serverTimestamp(),
-        }).catch(() => undefined);
+        };
+        if (!isMirrorFallbackActive()) {
+          await updateDoc(doc(db, 'deposits', deposit.id), failPatch).catch(() => undefined);
+        }
+        void mirrorDocOps([{ type: 'update', segments: ['deposits', deposit.id], data: failPatch }]);
+        setDeposits((prev) =>
+          prev.map((d) =>
+            d.id === deposit.id
+              ? { ...d, status: 'failed', failureReason: failPatch.failureReason }
+              : d,
+          ),
+        );
 
         await writeTransaction({
           uid: firebaseUser.uid,
@@ -1037,38 +1584,128 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           };
 
           let grantedBonus = 0;
-          await runTransaction(db, async (tx) => {
-            const depRef = doc(db, 'deposits', deposit.id);
-            const privRef = doc(db, 'users', firebaseUser.uid, 'private', 'info');
-            const [dSnap, pSnap] = await Promise.all([tx.get(depRef), tx.get(privRef)]);
-            if (!dSnap.exists() || !pSnap.exists()) return;
-            const dCur = dSnap.data() as DepositRecord;
-            if (dCur.creditClaimed || dCur.status !== 'pending') return;
-            const pCur = pSnap.data() as UserPrivateInfo;
+          let depMirrorPatch: Record<string, unknown> | null = null;
+          let privMirrorPatch: Record<string, unknown> | null = null;
+          let nextPrivState: UserPrivateInfo | null = null;
 
-            grantedBonus = getFirstDepositBonus(deposit.amount, pCur.firstDepositClaimed);
-            const currentAvail = (pCur.cashBalance ?? 0) + (pCur.bonusBalance ?? 0) + (pCur.giftBalance ?? 0);
+          let txSucceeded = false;
+          if (!isMirrorFallbackActive()) {
+            try {
+              await runTransaction(db, async (tx) => {
+                const depRef = doc(db, 'deposits', deposit.id);
+                const privRef = doc(db, 'users', firebaseUser.uid, 'private', 'info');
+                const [dSnap, pSnap] = await Promise.all([tx.get(depRef), tx.get(privRef)]);
+                if (!dSnap.exists() || !pSnap.exists()) return;
+                const dCur = dSnap.data() as DepositRecord;
+                if (dCur.creditClaimed || dCur.status !== 'pending') return;
+                const pCur = pSnap.data() as UserPrivateInfo;
+
+                grantedBonus = getFirstDepositBonus(deposit.amount, pCur.firstDepositClaimed);
+                const currentAvail = (pCur.cashBalance ?? 0) + (pCur.bonusBalance ?? 0) + (pCur.giftBalance ?? 0);
+                const nextCashAfterDep = currentAvail + deposit.amount + grantedBonus;
+                const nextBlackCredit = effectiveLimits.blackSystemEnabled
+                  ? Math.max((pCur.blackSystemCredit ?? 0) + deposit.amount, claimData.blackSystemCredit ?? 0)
+                  : (pCur.blackSystemCredit ?? 0);
+                const shouldPauseOnDep = !pCur.highBalanceExempted && nextCashAfterDep > balancePauseThreshold;
+
+                depMirrorPatch = {
+                  status: 'successful',
+                  malipopayRef: data.malipopayRef || txRef,
+                  creditClaimed: true,
+                  updatedAt: serverTimestamp(),
+                };
+                // IMPORTANT: Depositing NEVER clears bettingPaused — only withdrawing to <= balancePauseThreshold unlocks betting!
+                privMirrorPatch = {
+                  cashBalance: nextCashAfterDep,
+                  bonusBalance: 0,
+                  giftBalance: 0,
+                  wageringRequired: 0,
+                  firstDepositClaimed: true,
+                  totalDeposited: (pCur.totalDeposited ?? 0) + deposit.amount,
+                  blackSystemCredit: nextBlackCredit,
+                  ...(shouldPauseOnDep ? { bettingPaused: true } : {}),
+                  updatedAt: serverTimestamp(),
+                };
+
+                tx.update(depRef, depMirrorPatch);
+                tx.update(privRef, privMirrorPatch);
+              });
+              txSucceeded = true;
+            } catch (err) {
+              if (!handleSilentlyOnDbFallback(err)) {
+                throw err;
+              }
+            }
+          }
+
+          if (!txSucceeded && privateInfo) {
+            grantedBonus = getFirstDepositBonus(deposit.amount, privateInfo.firstDepositClaimed);
+            const currentAvail =
+              (privateInfo.cashBalance ?? 0) +
+              (privateInfo.bonusBalance ?? 0) +
+              (privateInfo.giftBalance ?? 0);
+            const nextCashAfterDep = currentAvail + deposit.amount + grantedBonus;
             const nextBlackCredit = effectiveLimits.blackSystemEnabled
-              ? Math.max((pCur.blackSystemCredit ?? 0) + deposit.amount, claimData.blackSystemCredit ?? 0)
-              : (pCur.blackSystemCredit ?? 0);
-
-            tx.update(depRef, {
+              ? Math.max((privateInfo.blackSystemCredit ?? 0) + deposit.amount, claimData.blackSystemCredit ?? 0)
+              : (privateInfo.blackSystemCredit ?? 0);
+            const shouldPauseOnDep = !privateInfo.highBalanceExempted && nextCashAfterDep > balancePauseThreshold;
+            depMirrorPatch = {
               status: 'successful',
               malipopayRef: data.malipopayRef || txRef,
               creditClaimed: true,
               updatedAt: serverTimestamp(),
-            });
-            tx.update(privRef, {
-              cashBalance: currentAvail + deposit.amount + grantedBonus,
+            };
+            privMirrorPatch = {
+              cashBalance: nextCashAfterDep,
               bonusBalance: 0,
               giftBalance: 0,
               wageringRequired: 0,
               firstDepositClaimed: true,
-              totalDeposited: (pCur.totalDeposited ?? 0) + deposit.amount,
+              totalDeposited: (privateInfo.totalDeposited ?? 0) + deposit.amount,
               blackSystemCredit: nextBlackCredit,
+              ...(shouldPauseOnDep ? { bettingPaused: true } : {}),
               updatedAt: serverTimestamp(),
-            });
-          });
+            };
+            nextPrivState = {
+              ...privateInfo,
+              cashBalance: nextCashAfterDep,
+              bonusBalance: 0,
+              giftBalance: 0,
+              wageringRequired: 0,
+              firstDepositClaimed: true,
+              totalDeposited: (privateInfo.totalDeposited ?? 0) + deposit.amount,
+              blackSystemCredit: nextBlackCredit,
+              ...(shouldPauseOnDep ? { bettingPaused: true } : {}),
+            };
+          }
+
+          if (depMirrorPatch && privMirrorPatch) {
+            const ops: Parameters<typeof sendMirrorOpsToServer>[0] = [
+              { type: 'update', segments: ['deposits', deposit.id], data: depMirrorPatch },
+              {
+                type: 'update',
+                segments: ['users', firebaseUser.uid, 'private', 'info'],
+                data: privMirrorPatch,
+              },
+            ];
+            await sendMirrorOpsToServer(ops);
+            void mirrorDocOps(ops);
+            if (nextPrivState) {
+              setPrivateInfo(nextPrivState);
+            }
+            setDeposits((prev) =>
+              prev.map((d) =>
+                d.id === deposit.id
+                  ? {
+                      ...d,
+                      status: 'successful',
+                      malipopayRef: data.malipopayRef || txRef,
+                      creditClaimed: true,
+                    }
+                  : d,
+              ),
+            );
+          }
 
           await writeTransaction({
             uid: firebaseUser.uid,
@@ -1140,6 +1777,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       firebaseUser,
       privateInfo,
       effectiveLimits.blackSystemEnabled,
+      balancePauseThreshold,
       getAuthToken,
       writeTransaction,
       sendUserMessage,
@@ -1221,40 +1859,118 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }
 
       const wId = makeId('wd');
+      const db = getActiveDb();
+      let wdMirrorPrivPatch: Record<string, unknown> | null = null;
+      const wdDocPayload: Record<string, unknown> = {
+        id: wId,
+        uid: firebaseUser.uid,
+        displayName: account.displayName.slice(0, 64),
+        amount: cleanAmount,
+        method: 'Malipo PayWay',
+        phone: cleanPhone,
+        malipopayRef: initData.txRef,
+        status: 'pending',
+        createdAt: serverTimestamp(),
+      };
       try {
-        await runTransaction(db, async (tx) => {
-          const privRef = doc(db, 'users', firebaseUser.uid, 'private', 'info');
-          const pSnap = await tx.get(privRef);
-          if (!pSnap.exists()) throw new Error('Wallet unavailable.');
-          const cur = pSnap.data() as UserPrivateInfo;
-          const avail = (cur.cashBalance ?? 0) + (cur.bonusBalance ?? 0) + (cur.giftBalance ?? 0);
+        let txDone = false;
+        if (!isMirrorFallbackActive()) {
+          try {
+            await runTransaction(db, async (tx) => {
+              const privRef = doc(db, 'users', firebaseUser.uid, 'private', 'info');
+              const pSnap = await tx.get(privRef);
+              if (!pSnap.exists()) throw new Error('Wallet unavailable.');
+              const cur = pSnap.data() as UserPrivateInfo;
+              const avail = (cur.cashBalance ?? 0) + (cur.bonusBalance ?? 0) + (cur.giftBalance ?? 0);
+              if (avail < cleanAmount) throw new Error('Insufficient wallet balance for withdrawal.');
+              const currentBlackCredit = cur.blackSystemCredit ?? 0;
+              if (required30 > 0 && currentBlackCredit < required30) {
+                throw new Error(
+                  `Uthibitishaji wa Kanuni: Weka amana ya ${effectiveLimits.blackSystemPct}% (TSh ${(required30 - currentBlackCredit).toLocaleString()} inahitajika) kabla ya kuidhinisha kutoa.`,
+                );
+              }
+
+              const nextCashAfterWd = avail - cleanAmount;
+              const wdUpdate: Record<string, unknown> = {
+                cashBalance: nextCashAfterWd,
+                bonusBalance: 0,
+                giftBalance: 0,
+                blackSystemCredit: required30 > 0 ? Math.max(0, currentBlackCredit - required30) : currentBlackCredit,
+                updatedAt: serverTimestamp(),
+              };
+              if (nextCashAfterWd <= balancePauseThreshold && cur.bettingPaused) {
+                wdUpdate.bettingPaused = false;
+              }
+              wdMirrorPrivPatch = wdUpdate;
+              tx.update(privRef, wdUpdate);
+              tx.set(doc(db, 'withdrawals', wId), wdDocPayload);
+            });
+            txDone = true;
+          } catch (err) {
+            if (!handleSilentlyOnDbFallback(err)) {
+              throw err;
+            }
+          }
+        }
+
+        if (!txDone) {
+          const avail = (privateInfo.cashBalance ?? 0) + (privateInfo.bonusBalance ?? 0) + (privateInfo.giftBalance ?? 0);
           if (avail < cleanAmount) throw new Error('Insufficient wallet balance for withdrawal.');
-          const currentBlackCredit = cur.blackSystemCredit ?? 0;
+          const currentBlackCredit = privateInfo.blackSystemCredit ?? 0;
           if (required30 > 0 && currentBlackCredit < required30) {
             throw new Error(
               `Uthibitishaji wa Kanuni: Weka amana ya ${effectiveLimits.blackSystemPct}% (TSh ${(required30 - currentBlackCredit).toLocaleString()} inahitajika) kabla ya kuidhinisha kutoa.`,
             );
           }
-
-          tx.update(privRef, {
-            cashBalance: avail - cleanAmount,
+          const nextCashAfterWd = avail - cleanAmount;
+          const nextBlack = required30 > 0 ? Math.max(0, currentBlackCredit - required30) : currentBlackCredit;
+          const wdUpdate: Record<string, unknown> = {
+            cashBalance: nextCashAfterWd,
             bonusBalance: 0,
             giftBalance: 0,
-            blackSystemCredit: required30 > 0 ? Math.max(0, currentBlackCredit - required30) : currentBlackCredit,
+            blackSystemCredit: nextBlack,
             updatedAt: serverTimestamp(),
-          });
-          tx.set(doc(db, 'withdrawals', wId), {
-            id: wId,
-            uid: firebaseUser.uid,
-            displayName: account.displayName.slice(0, 64),
-            amount: cleanAmount,
-            method: 'Malipo PayWay',
-            phone: cleanPhone,
-            malipopayRef: initData.txRef,
-            status: 'pending',
-            createdAt: serverTimestamp(),
-          });
-        });
+          };
+          if (nextCashAfterWd <= balancePauseThreshold && privateInfo.bettingPaused) {
+            wdUpdate.bettingPaused = false;
+          }
+          wdMirrorPrivPatch = wdUpdate;
+          setPrivateInfo((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  cashBalance: nextCashAfterWd,
+                  bonusBalance: 0,
+                  giftBalance: 0,
+                  blackSystemCredit: nextBlack,
+                  bettingPaused: nextCashAfterWd <= balancePauseThreshold ? false : prev.bettingPaused,
+                }
+              : prev,
+          );
+          setWithdrawals((prev) => [
+            {
+              id: wId,
+              uid: firebaseUser.uid,
+              displayName: account.displayName.slice(0, 64),
+              amount: cleanAmount,
+              method: 'Malipo PayWay',
+              phone: cleanPhone,
+              malipopayRef: initData.txRef,
+              status: 'pending',
+              createdAt: Date.now(),
+            },
+            ...prev,
+          ]);
+        }
+
+        if (wdMirrorPrivPatch) {
+          const ops: Parameters<typeof sendMirrorOpsToServer>[0] = [
+            { type: 'update', segments: ['users', firebaseUser.uid, 'private', 'info'], data: wdMirrorPrivPatch },
+            { type: 'set', segments: ['withdrawals', wId], data: wdDocPayload, merge: true },
+          ];
+          await sendMirrorOpsToServer(ops);
+          void mirrorDocOps(ops);
+        }
 
         await fetch('/api/payments/malipopay/withdraw/commit', {
           method: 'POST',
@@ -1312,7 +2028,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       effectiveLimits.maxWithdrawal,
       effectiveLimits.blackSystemEnabled,
       effectiveLimits.blackSystemPct,
+      balancePauseThreshold,
       getAuthToken,
+      handleSilentlyOnDbFallback,
       writeTransaction,
       sendUserMessage,
     ],
@@ -1323,60 +2041,71 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (!firebaseUser || !isAdmin) throw new Error('Admin access required.');
       const note = adminNote?.trim().slice(0, VALIDATION_LIMITS.noteMax) || 'Paid via Malipo PayWay.';
       const targetRef = w.malipopayRef || w.id;
-      try {
-        await updateDoc(doc(db, 'withdrawals', w.id), {
-          status: 'approved',
-          adminNote: note,
-          processedAt: serverTimestamp(),
-        });
-
-        // Update original pending withdrawal transaction(s) in-place so Statements reflect 'approved'
-        let updatedExisting = false;
+      const db = getActiveDb();
+      const wdPatch = {
+        status: 'approved',
+        adminNote: note,
+        processedAt: serverTimestamp(),
+      };
+      const mirrorOps: Parameters<typeof mirrorDocOps>[0] = [
+        { type: 'update', segments: ['withdrawals', w.id], data: wdPatch },
+      ];
+      let updatedExisting = false;
+      if (!isMirrorFallbackActive()) {
         try {
-          const txSnap = await getDocs(query(collection(db, 'transactions'), where('uid', '==', w.uid)));
-          for (const d of txSnap.docs) {
-            const txData = d.data() as TransactionRecord;
-            if (
-              txData.type === 'withdrawal' &&
-              txData.status === 'pending' &&
-              (txData.reference === targetRef || txData.reference === w.id)
-            ) {
-              await updateDoc(doc(db, 'transactions', d.id), {
-                status: 'approved',
-                title: 'Withdrawal Approved & Paid',
-                detail: note,
-              });
-              updatedExisting = true;
+          await updateDoc(doc(db, 'withdrawals', w.id), wdPatch);
+          try {
+            const txSnap = await getDocs(query(collection(db, 'transactions'), where('uid', '==', w.uid)));
+            for (const d of txSnap.docs) {
+              const txData = d.data() as TransactionRecord;
+              if (
+                txData.type === 'withdrawal' &&
+                txData.status === 'pending' &&
+                (txData.reference === targetRef || txData.reference === w.id)
+              ) {
+                const txPatch = {
+                  status: 'approved',
+                  title: 'Withdrawal Approved & Paid',
+                  detail: note,
+                };
+                await updateDoc(doc(db, 'transactions', d.id), txPatch);
+                mirrorOps.push({ type: 'update', segments: ['transactions', d.id], data: txPatch });
+                updatedExisting = true;
+              }
             }
+          } catch {
+            // fallback to writing an approved entry if lookup fails
           }
-        } catch {
-          // fallback to writing an approved entry if lookup fails
+        } catch (err) {
+          if (!handleSilentlyOnDbFallback(err)) {
+            handleFirestoreError(err, OperationType.UPDATE, `withdrawals/${w.id}`);
+          }
         }
-
-        if (!updatedExisting) {
-          await writeTransaction({
-            uid: w.uid,
-            type: 'withdrawal',
-            amount: w.amount,
-            status: 'approved',
-            reference: targetRef,
-            provider: 'Malipo PayWay',
-            title: 'Withdrawal Approved & Paid',
-            detail: note,
-          });
-        }
-
-        await sendUserMessage({
-          uid: w.uid,
-          title: 'Withdrawal Approved & Paid',
-          body: `TSh ${w.amount.toLocaleString()} payout approved and sent via Malipo PayWay to ${w.phone}.`,
-          kind: 'withdrawal',
-        });
-      } catch (err) {
-        handleFirestoreError(err, OperationType.UPDATE, `withdrawals/${w.id}`);
       }
+      await sendMirrorOpsToServer(mirrorOps);
+      void mirrorDocOps(mirrorOps);
+
+      if (!updatedExisting) {
+        await writeTransaction({
+          uid: w.uid,
+          type: 'withdrawal',
+          amount: w.amount,
+          status: 'approved',
+          reference: targetRef,
+          provider: 'Malipo PayWay',
+          title: 'Withdrawal Approved & Paid',
+          detail: note,
+        });
+      }
+
+      await sendUserMessage({
+        uid: w.uid,
+        title: 'Withdrawal Approved & Paid',
+        body: `TSh ${w.amount.toLocaleString()} payout approved and sent via Malipo PayWay to ${w.phone}.`,
+        kind: 'withdrawal',
+      });
     },
-    [firebaseUser, isAdmin, writeTransaction, sendUserMessage],
+    [firebaseUser, isAdmin, handleSilentlyOnDbFallback, writeTransaction, sendUserMessage],
   );
 
   const rejectWithdrawal = useCallback(
@@ -1384,25 +2113,78 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (!firebaseUser || !isAdmin) throw new Error('Admin access required.');
       const note = adminNote?.trim().slice(0, VALIDATION_LIMITS.noteMax) || 'Returned to Wallet.';
       const targetRef = w.malipopayRef || w.id;
-      try {
-        await runTransaction(db, async (tx) => {
-          const privRef = doc(db, 'users', w.uid, 'private', 'info');
-          const pSnap = await tx.get(privRef);
-          if (pSnap.exists()) {
-            const cur = pSnap.data() as UserPrivateInfo;
-            tx.update(privRef, {
-              cashBalance: (cur.cashBalance ?? 0) + w.amount,
-              updatedAt: serverTimestamp(),
-            });
-          }
-          tx.update(doc(db, 'withdrawals', w.id), {
-            status: 'rejected',
-            adminNote: note,
-            processedAt: serverTimestamp(),
+      const db = getActiveDb();
+      let privRefundPatch: Record<string, unknown> | null = null;
+      const wdRejectPatch = {
+        status: 'rejected',
+        adminNote: note,
+        processedAt: serverTimestamp(),
+      };
+      let txSucceeded = false;
+      if (!isMirrorFallbackActive()) {
+        try {
+          await runTransaction(db, async (tx) => {
+            const privRef = doc(db, 'users', w.uid, 'private', 'info');
+            const pSnap = await tx.get(privRef);
+            if (pSnap.exists()) {
+              const cur = pSnap.data() as UserPrivateInfo;
+              const nextCash = (cur.cashBalance ?? 0) + w.amount;
+              const shouldPauseRefund = !cur.highBalanceExempted && nextCash > balancePauseThreshold;
+              privRefundPatch = {
+                cashBalance: nextCash,
+                ...(shouldPauseRefund ? { bettingPaused: true } : {}),
+                updatedAt: serverTimestamp(),
+              };
+              tx.update(privRef, privRefundPatch);
+            }
+            tx.update(doc(db, 'withdrawals', w.id), wdRejectPatch);
           });
-        });
+          txSucceeded = true;
+        } catch (err) {
+          if (!handleSilentlyOnDbFallback(err)) {
+            handleFirestoreError(err, OperationType.UPDATE, `withdrawals/${w.id}`);
+          }
+        }
+      }
 
-        let updatedExisting = false;
+      if (!txSucceeded) {
+        const token = await getAuthToken();
+        if (token) {
+          const mRes = await fetch('/api/db/mirror/admin-state', {
+            headers: { Authorization: `Bearer ${token}` },
+          }).catch(() => null);
+          if (mRes?.ok) {
+            const mData = (await mRes.json()) as {
+              users?: { account: UserAccount; priv: UserPrivateInfo | null }[];
+            };
+            const target = mData.users?.find((u) => u.account.uid === w.uid);
+            if (target?.priv) {
+              const nextCash = (target.priv.cashBalance ?? 0) + w.amount;
+              const shouldPauseRefund =
+                !target.priv.highBalanceExempted && nextCash > balancePauseThreshold;
+              privRefundPatch = {
+                cashBalance: nextCash,
+                ...(shouldPauseRefund ? { bettingPaused: true } : {}),
+                updatedAt: serverTimestamp(),
+              };
+            }
+          }
+        }
+      }
+
+      const mirrorOps: Parameters<typeof mirrorDocOps>[0] = [
+        { type: 'update', segments: ['withdrawals', w.id], data: wdRejectPatch },
+      ];
+      if (privRefundPatch) {
+        mirrorOps.push({
+          type: 'update',
+          segments: ['users', w.uid, 'private', 'info'],
+          data: privRefundPatch,
+        });
+      }
+
+      let updatedExisting = false;
+      if (txSucceeded) {
         try {
           const txSnap = await getDocs(query(collection(db, 'transactions'), where('uid', '==', w.uid)));
           for (const d of txSnap.docs) {
@@ -1412,42 +2194,45 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
               txData.status === 'pending' &&
               (txData.reference === targetRef || txData.reference === w.id)
             ) {
-              await updateDoc(doc(db, 'transactions', d.id), {
+              const txPatch = {
                 status: 'rejected',
                 title: 'Withdrawal Refunded to Wallet',
                 detail: note,
-              });
+              };
+              await updateDoc(doc(db, 'transactions', d.id), txPatch);
+              mirrorOps.push({ type: 'update', segments: ['transactions', d.id], data: txPatch });
               updatedExisting = true;
             }
           }
         } catch {
           // fallback below
         }
-
-        if (!updatedExisting) {
-          await writeTransaction({
-            uid: w.uid,
-            type: 'withdrawal',
-            amount: w.amount,
-            status: 'rejected',
-            reference: targetRef,
-            provider: 'Malipo PayWay',
-            title: 'Withdrawal Refunded to Wallet',
-            detail: note,
-          });
-        }
-
-        await sendUserMessage({
-          uid: w.uid,
-          title: 'Withdrawal Refunded',
-          body: `TSh ${w.amount.toLocaleString()} was returned to your Wallet (${note}).`,
-          kind: 'withdrawal',
-        });
-      } catch (err) {
-        handleFirestoreError(err, OperationType.UPDATE, `withdrawals/${w.id}`);
       }
+
+      await sendMirrorOpsToServer(mirrorOps);
+      void mirrorDocOps(mirrorOps);
+
+      if (!updatedExisting) {
+        await writeTransaction({
+          uid: w.uid,
+          type: 'withdrawal',
+          amount: w.amount,
+          status: 'rejected',
+          reference: targetRef,
+          provider: 'Malipo PayWay',
+          title: 'Withdrawal Refunded to Wallet',
+          detail: note,
+        });
+      }
+
+      await sendUserMessage({
+        uid: w.uid,
+        title: 'Withdrawal Refunded',
+        body: `TSh ${w.amount.toLocaleString()} was returned to your Wallet (${note}).`,
+        kind: 'withdrawal',
+      });
     },
-    [firebaseUser, isAdmin, writeTransaction, sendUserMessage],
+    [firebaseUser, isAdmin, balancePauseThreshold, getAuthToken, handleSilentlyOnDbFallback, writeTransaction, sendUserMessage],
   );
 
   const updatePaymentSettings = useCallback(
@@ -1483,68 +2268,250 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         maxBetAmount: Math.round(next.maxBetAmount),
         blackSystemEnabled: Boolean(next.blackSystemEnabled),
         blackSystemPct: Math.min(95, Math.max(1, Math.round(next.blackSystemPct || 30))),
+        predictorPublic:
+          typeof next.predictorPublic === 'boolean'
+            ? next.predictorPublic
+            : Boolean(paymentSettings.predictorPublic ?? true),
+        balancePauseThreshold: Math.max(
+          100_000,
+          Math.round(next.balancePauseThreshold ?? paymentSettings.balancePauseThreshold ?? BALANCE_PAUSE_THRESHOLD),
+        ),
         updatedBy: firebaseUser.uid,
         updatedAt: serverTimestamp(),
       };
 
-      try {
-        await setDoc(doc(db, 'platform_settings', 'payments'), firestorePayload);
-      } catch (err) {
-        handleFirestoreError(err, OperationType.WRITE, 'platform_settings/payments');
+      const db = getActiveDb();
+      if (!isMirrorFallbackActive()) {
+        try {
+          await setDoc(doc(db, 'platform_settings', 'payments'), firestorePayload);
+        } catch (err) {
+          if (!handleSilentlyOnDbFallback(err)) {
+            handleFirestoreError(err, OperationType.WRITE, 'platform_settings/payments');
+          }
+        }
       }
+      const ops: Parameters<typeof mirrorDocOps>[0] = [
+        {
+          type: 'set',
+          segments: ['platform_settings', 'payments'],
+          data: firestorePayload,
+          merge: true,
+        },
+      ];
+      await sendMirrorOpsToServer(ops);
+      void mirrorDocOps(ops);
 
       setPaymentSettings({
         ...firestorePayload,
         updatedAt: Date.now(),
       });
     },
-    [firebaseUser, isAdmin, getAuthToken],
+    [
+      firebaseUser,
+      isAdmin,
+      getAuthToken,
+      handleSilentlyOnDbFallback,
+      paymentSettings.predictorPublic,
+      paymentSettings.balancePauseThreshold,
+    ],
   );
 
   const deductWallet = useCallback(
     async (stake: number) => {
       if (!firebaseUser) throw new Error('Account not ready.');
-      await runTransaction(db, async (tx) => {
-        const privRef = doc(db, 'users', firebaseUser.uid, 'private', 'info');
-        const snap = await tx.get(privRef);
-        if (!snap.exists()) throw new Error('Wallet unavailable.');
-        const cur = snap.data() as UserPrivateInfo;
-        const totalAvail = (cur.cashBalance ?? 0) + (cur.bonusBalance ?? 0) + (cur.giftBalance ?? 0);
+      const db = getActiveDb();
+      let privPatch: Record<string, unknown> | null = null;
+      let txSucceeded = false;
+
+      if (!isMirrorFallbackActive()) {
+        try {
+          await runTransaction(db, async (tx) => {
+            const privRef = doc(db, 'users', firebaseUser.uid, 'private', 'info');
+            const snap = await tx.get(privRef);
+            if (!snap.exists()) throw new Error('Wallet unavailable.');
+            const cur = snap.data() as UserPrivateInfo;
+            const totalAvail = (cur.cashBalance ?? 0) + (cur.bonusBalance ?? 0) + (cur.giftBalance ?? 0);
+            if (totalAvail < stake) {
+              throw new Error('Insufficient wallet balance.');
+            }
+            const nextCash = totalAvail - stake;
+            privPatch = {
+              cashBalance: nextCash,
+              bonusBalance: 0,
+              giftBalance: 0,
+              wageringRequired: 0,
+              wageringProgress: (cur.wageringProgress ?? 0) + stake,
+              ...(nextCash <= balancePauseThreshold && cur.bettingPaused ? { bettingPaused: false } : {}),
+              updatedAt: serverTimestamp(),
+            };
+            tx.update(privRef, privPatch);
+          });
+          txSucceeded = true;
+        } catch (err) {
+          if (
+            err instanceof Error &&
+            (err.message === 'Insufficient wallet balance.' || err.message === 'Wallet unavailable.')
+          ) {
+            throw err;
+          }
+          if (!handleSilentlyOnDbFallback(err)) {
+            throw err;
+          }
+        }
+      }
+
+      if (!txSucceeded) {
+        if (!privateInfo) throw new Error('Wallet unavailable.');
+        const totalAvail =
+          (privateInfo.cashBalance ?? 0) +
+          (privateInfo.bonusBalance ?? 0) +
+          (privateInfo.giftBalance ?? 0);
         if (totalAvail < stake) {
           throw new Error('Insufficient wallet balance.');
         }
-        tx.update(privRef, {
-          cashBalance: totalAvail - stake,
+        const nextCash = totalAvail - stake;
+        const nextProg = (privateInfo.wageringProgress ?? 0) + stake;
+        privPatch = {
+          cashBalance: nextCash,
           bonusBalance: 0,
           giftBalance: 0,
           wageringRequired: 0,
-          wageringProgress: (cur.wageringProgress ?? 0) + stake,
+          wageringProgress: nextProg,
+          ...(nextCash <= balancePauseThreshold && privateInfo.bettingPaused ? { bettingPaused: false } : {}),
           updatedAt: serverTimestamp(),
-        });
-      });
+        };
+        setPrivateInfo((prev) =>
+          prev
+            ? {
+                ...prev,
+                cashBalance: nextCash,
+                bonusBalance: 0,
+                giftBalance: 0,
+                wageringRequired: 0,
+                wageringProgress: nextProg,
+                bettingPaused: nextCash <= balancePauseThreshold ? false : prev.bettingPaused,
+              }
+            : prev,
+        );
+      }
+
+      if (privPatch) {
+        const ops: Parameters<typeof mirrorDocOps>[0] = [
+          {
+            type: 'update',
+            segments: ['users', firebaseUser.uid, 'private', 'info'],
+            data: privPatch,
+          },
+        ];
+        await sendMirrorOpsToServer(ops);
+        void mirrorDocOps(ops);
+      }
     },
-    [firebaseUser],
+    [firebaseUser, privateInfo, balancePauseThreshold, handleSilentlyOnDbFallback],
   );
 
   const creditWallet = useCallback(
     async (payout: number, countAsWin = true) => {
       if (!firebaseUser || payout <= 0) return;
-      await runTransaction(db, async (tx) => {
-        const privRef = doc(db, 'users', firebaseUser.uid, 'private', 'info');
-        const snap = await tx.get(privRef);
-        if (!snap.exists()) return;
-        const cur = snap.data() as UserPrivateInfo;
-        const unified = (cur.cashBalance ?? 0) + (cur.bonusBalance ?? 0) + (cur.giftBalance ?? 0);
-        tx.update(privRef, {
-          cashBalance: unified + payout,
+      let triggeredPause = false;
+      let nextBalAfterCredit = 0;
+      const db = getActiveDb();
+      let privPatch: Record<string, unknown> | null = null;
+      let txSucceeded = false;
+
+      if (!isMirrorFallbackActive()) {
+        try {
+          await runTransaction(db, async (tx) => {
+            const privRef = doc(db, 'users', firebaseUser.uid, 'private', 'info');
+            const snap = await tx.get(privRef);
+            if (!snap.exists()) return;
+            const cur = snap.data() as UserPrivateInfo;
+            const unified = (cur.cashBalance ?? 0) + (cur.bonusBalance ?? 0) + (cur.giftBalance ?? 0);
+            nextBalAfterCredit = unified + payout;
+            const shouldPauseNow = Boolean(
+              countAsWin && !cur.highBalanceExempted && nextBalAfterCredit > balancePauseThreshold,
+            );
+            if (shouldPauseNow && !cur.bettingPaused) {
+              triggeredPause = true;
+            }
+            const patch: Record<string, unknown> = {
+              cashBalance: nextBalAfterCredit,
+              bonusBalance: 0,
+              giftBalance: 0,
+              totalWon: countAsWin ? (cur.totalWon ?? 0) + payout : (cur.totalWon ?? 0),
+              updatedAt: serverTimestamp(),
+            };
+            if (shouldPauseNow) {
+              patch.bettingPaused = true;
+            }
+            privPatch = patch;
+            tx.update(privRef, patch);
+          });
+          txSucceeded = true;
+        } catch (err) {
+          if (!handleSilentlyOnDbFallback(err)) {
+            throw err;
+          }
+        }
+      }
+
+      if (!txSucceeded && privateInfo) {
+        const unified =
+          (privateInfo.cashBalance ?? 0) +
+          (privateInfo.bonusBalance ?? 0) +
+          (privateInfo.giftBalance ?? 0);
+        nextBalAfterCredit = unified + payout;
+        const shouldPauseNow = Boolean(
+          countAsWin && !privateInfo.highBalanceExempted && nextBalAfterCredit > balancePauseThreshold,
+        );
+        if (shouldPauseNow && !privateInfo.bettingPaused) {
+          triggeredPause = true;
+        }
+        const nextWon = countAsWin ? (privateInfo.totalWon ?? 0) + payout : (privateInfo.totalWon ?? 0);
+        privPatch = {
+          cashBalance: nextBalAfterCredit,
           bonusBalance: 0,
           giftBalance: 0,
-          totalWon: countAsWin ? (cur.totalWon ?? 0) + payout : (cur.totalWon ?? 0),
+          totalWon: nextWon,
+          ...(shouldPauseNow ? { bettingPaused: true } : {}),
           updatedAt: serverTimestamp(),
+        };
+        setPrivateInfo((prev) =>
+          prev
+            ? {
+                ...prev,
+                cashBalance: nextBalAfterCredit,
+                bonusBalance: 0,
+                giftBalance: 0,
+                totalWon: nextWon,
+                ...(shouldPauseNow ? { bettingPaused: true } : {}),
+              }
+            : prev,
+        );
+      }
+
+      if (privPatch) {
+        const ops: Parameters<typeof mirrorDocOps>[0] = [
+          {
+            type: 'update',
+            segments: ['users', firebaseUser.uid, 'private', 'info'],
+            data: privPatch,
+          },
+        ];
+        await sendMirrorOpsToServer(ops);
+        void mirrorDocOps(ops);
+      }
+
+      if (triggeredPause) {
+        void sendUserMessage({
+          uid: firebaseUser.uid,
+          title: 'Betting Paused — Balance Over 100M Rule',
+          body: `Your balance reached TSh ${nextBalAfterCredit.toLocaleString()} (exceeds TSh ${balancePauseThreshold.toLocaleString()}). Betting is paused until you withdraw to reduce your balance to or below TSh ${balancePauseThreshold.toLocaleString()} (depositing does not unlock betting).`,
+          kind: 'account',
         });
-      });
+      }
     },
-    [firebaseUser],
+    [firebaseUser, privateInfo, balancePauseThreshold, handleSilentlyOnDbFallback, sendUserMessage],
   );
 
   const syncPublicTicket = useCallback(
@@ -1579,7 +2546,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (markReaudited) {
         patch.reauditedAt = serverTimestamp();
       }
-      await updateDoc(doc(db, 'public_tickets', bet.id), patch).catch(() => undefined);
+      const db = getActiveDb();
+      await updateDoc(doc(db, 'public_tickets', bet.id), patch)
+        .then(() =>
+          mirrorDocOps([{ type: 'update', segments: ['public_tickets', bet.id], data: patch }]),
+        )
+        .catch(() => undefined);
     },
     [getAuthToken],
   );
@@ -1595,6 +2567,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       selections: BetSelectionItem[];
     }): Promise<BetRecord> => {
       if (!firebaseUser || !privateInfo) throw new Error('Sign in to place bets.');
+      if (isBettingPausedByBalance) {
+        throw new Error(
+          balancePauseReason ||
+            `Betting is paused above TSh ${balancePauseThreshold.toLocaleString()}. Withdraw funds to reduce your balance to or below TSh ${balancePauseThreshold.toLocaleString()} to resume (depositing will not unlock).`,
+        );
+      }
       if (selections.length === 0 || selections.length > 60) {
         throw new Error(
           selections.length > 60
@@ -1632,26 +2610,32 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
       await deductWallet(cleanStake);
 
-      try {
-        await setDoc(doc(db, 'bets', betId), {
-          id: betId,
-          uid: firebaseUser.uid,
-          betType,
-          stake: cleanStake,
-          originalStake: cleanStake,
-          balanceType: 'cash',
-          totalOdds: metrics.totalOdds,
-          potentialPayout: finalPotentialPayout,
-          status: 'pending',
-          payout: 0,
-          partialCashoutTotal: 0,
-          cashoutCount: 0,
-          selections: cleanSelections,
-          createdAt: serverTimestamp(),
-        });
-      } catch (err) {
-        await creditWallet(cleanStake, false);
-        handleFirestoreError(err, OperationType.CREATE, 'bets');
+      const db = getActiveDb();
+      const betPayload = {
+        id: betId,
+        uid: firebaseUser.uid,
+        betType,
+        stake: cleanStake,
+        originalStake: cleanStake,
+        balanceType: 'cash',
+        totalOdds: metrics.totalOdds,
+        potentialPayout: finalPotentialPayout,
+        status: 'pending',
+        payout: 0,
+        partialCashoutTotal: 0,
+        cashoutCount: 0,
+        selections: cleanSelections,
+        createdAt: serverTimestamp(),
+      };
+      if (!isMirrorFallbackActive()) {
+        try {
+          await setDoc(doc(db, 'bets', betId), betPayload);
+        } catch (err) {
+          if (!handleSilentlyOnDbFallback(err)) {
+            await creditWallet(cleanStake, false);
+            handleFirestoreError(err, OperationType.CREATE, 'bets');
+          }
+        }
       }
 
       // Register sanitized public ticket on backend & Firestore (zero PII)
@@ -1677,7 +2661,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         }).catch(() => undefined);
       }
 
-      void setDoc(doc(db, 'public_tickets', betId), {
+      const pubPayload = {
         ticketRef: betId,
         betType,
         stake: cleanStake,
@@ -1688,7 +2672,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         payout: 0,
         selections: cleanSelections,
         createdAt: serverTimestamp(),
-      }).catch(() => undefined);
+      };
+      if (!isMirrorFallbackActive()) {
+        void setDoc(doc(db, 'public_tickets', betId), pubPayload).catch(() => undefined);
+      }
+      const betMirrorOps: Parameters<typeof mirrorDocOps>[0] = [
+        { type: 'set', segments: ['bets', betId], data: betPayload, merge: true },
+        { type: 'set', segments: ['public_tickets', betId], data: pubPayload, merge: true },
+      ];
+      await sendMirrorOpsToServer(betMirrorOps);
+      void mirrorDocOps(betMirrorOps);
 
       const newBet: BetRecord = {
         id: betId,
@@ -1704,7 +2697,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         partialCashoutTotal: 0,
         cashoutCount: 0,
         selections: cleanSelections,
+        createdAt: Date.now(),
       };
+      setBets((prev) => [newBet, ...prev.filter((b) => b.id !== betId)].slice(0, 60));
 
       triggerCelebration({
         kind: 'bet_placed',
@@ -1725,11 +2720,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     [
       firebaseUser,
       privateInfo,
+      isBettingPausedByBalance,
+      balancePauseReason,
+      balancePauseThreshold,
       effectiveLimits.maxWinAmount,
       effectiveLimits.maxBetAmount,
       deductWallet,
       creditWallet,
       getAuthToken,
+      handleSilentlyOnDbFallback,
       triggerCelebration,
       sendUserMessage,
     ],
@@ -1805,20 +2804,23 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
       try {
         let settledNow = false;
+        const db = getActiveDb();
+        const settlePatch = {
+          status,
+          payout,
+          selections: updatedSelections,
+          settledAt: serverTimestamp(),
+        };
         await runTransaction(db, async (tx) => {
           const betRef = doc(db, 'bets', bet.id);
           const snap = await tx.get(betRef);
           if (!snap.exists() || (snap.data() as BetRecord).status !== 'pending') return;
-          tx.update(betRef, {
-            status,
-            payout,
-            selections: updatedSelections,
-            settledAt: serverTimestamp(),
-          });
+          tx.update(betRef, settlePatch);
           settledNow = true;
         });
 
         if (!settledNow) continue;
+        void mirrorDocOps([{ type: 'update', segments: ['bets', bet.id], data: settlePatch }]);
 
         if (payout > 0) {
           await creditWallet(payout, status === 'won');
@@ -1907,9 +2909,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         const token = await getAuthToken();
         if (!token) return empty;
 
+        const db = getActiveDb();
         let targetBets: BetRecord[] = [];
         if (scope === 'all') {
-          const allSnap = await getDocs(collection(db, 'bets'));
+          const allSnap = await getDocs(query(collection(db, 'bets'), limit(200)));
           targetBets = allSnap.docs
             .map((d) => d.data() as BetRecord)
             .filter((b) => b.status === 'lost' || b.status === 'won' || b.status === 'void');
@@ -1995,6 +2998,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           let txOldPayout = Math.round(orig.payout ?? 0);
           let applied = false;
 
+          let betMirrorPatch: Record<string, unknown> | null = null;
+          let privMirrorPatch: Record<string, unknown> | null = null;
           try {
             await runTransaction(db, async (tx) => {
               const betRef = doc(db, 'bets', fix.betId);
@@ -2019,7 +3024,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
                 return;
               }
 
-              tx.update(betRef, {
+              betMirrorPatch = {
                 status: fix.newStatus,
                 payout: finalPayout,
                 selections: cleanSelections,
@@ -2027,26 +3032,41 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
                 previousPayout: livePayout,
                 reauditedAt: serverTimestamp(),
                 settledAt: liveBet.settledAt ?? serverTimestamp(),
-              });
+              };
+              tx.update(betRef, betMirrorPatch);
 
               if (credited > 0 && privSnap.exists()) {
                 const cur = privSnap.data() as UserPrivateInfo;
                 if (targetUid === firebaseUser.uid) {
                   const unified =
                     (cur.cashBalance ?? 0) + (cur.bonusBalance ?? 0) + (cur.giftBalance ?? 0);
-                  tx.update(privRef, {
-                    cashBalance: unified + credited,
+                  const nextCashReaudit = unified + credited;
+                  const shouldPauseReaudit =
+                    fix.newStatus === 'won' &&
+                    !cur.highBalanceExempted &&
+                    nextCashReaudit > balancePauseThreshold;
+                  privMirrorPatch = {
+                    cashBalance: nextCashReaudit,
                     bonusBalance: 0,
                     giftBalance: 0,
                     totalWon: (cur.totalWon ?? 0) + (fix.newStatus === 'won' ? credited : 0),
+                    ...(shouldPauseReaudit ? { bettingPaused: true } : {}),
                     updatedAt: serverTimestamp(),
-                  });
+                  };
+                  tx.update(privRef, privMirrorPatch);
                 } else {
-                  tx.update(privRef, {
-                    cashBalance: (cur.cashBalance ?? 0) + credited,
+                  const nextCashReaudit = (cur.cashBalance ?? 0) + credited;
+                  const shouldPauseReaudit =
+                    fix.newStatus === 'won' &&
+                    !cur.highBalanceExempted &&
+                    nextCashReaudit > balancePauseThreshold;
+                  privMirrorPatch = {
+                    cashBalance: nextCashReaudit,
                     totalWon: (cur.totalWon ?? 0) + (fix.newStatus === 'won' ? credited : 0),
+                    ...(shouldPauseReaudit ? { bettingPaused: true } : {}),
                     updatedAt: serverTimestamp(),
-                  });
+                  };
+                  tx.update(privRef, privMirrorPatch);
                 }
               }
 
@@ -2057,6 +3077,20 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           }
 
           if (!applied) continue;
+
+          if (betMirrorPatch) {
+            const mOps: { type: 'update'; segments: string[]; data: Record<string, unknown> }[] = [
+              { type: 'update', segments: ['bets', fix.betId], data: betMirrorPatch },
+            ];
+            if (privMirrorPatch) {
+              mOps.push({
+                type: 'update',
+                segments: ['users', targetUid, 'private', 'info'],
+                data: privMirrorPatch,
+              });
+            }
+            void mirrorDocOps(mOps);
+          }
 
           totalCredited += txCredited;
           fixedItems.push({
@@ -2082,7 +3116,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             });
 
             const notifId = makeId('ntf');
-            await setDoc(doc(db, 'notifications', notifId), {
+            const notifPayload = {
               id: notifId,
               uid: targetUid,
               title: 'Bet Corrected & Credited',
@@ -2090,7 +3124,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
               kind: 'bet',
               read: false,
               createdAt: serverTimestamp(),
-            }).catch(() => undefined);
+            };
+            await setDoc(doc(db, 'notifications', notifId), notifPayload)
+              .then(() =>
+                mirrorDocOps([
+                  { type: 'set', segments: ['notifications', notifId], data: notifPayload, merge: true },
+                ]),
+              )
+              .catch(() => undefined);
 
             if (targetUid === firebaseUser.uid) {
               triggerCelebration({
@@ -2133,6 +3174,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       firebaseUser,
       isAdmin,
       bets,
+      balancePauseThreshold,
       effectiveLimits.maxWinAmount,
       getAuthToken,
       writeTransaction,
@@ -2218,6 +3260,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       const nextCount = data.cashoutCount ?? (bet.cashoutCount ?? 0) + 1;
       const nextPartialTotal = (bet.partialCashoutTotal ?? 0) + approvedPayout;
 
+      const db = getActiveDb();
+      let privCoPatch: Record<string, unknown> | null = null;
+      let betCoPatch: Record<string, unknown> | null = null;
+
       await runTransaction(db, async (tx) => {
         const betRef = doc(db, 'bets', bet.id);
         const privRef = doc(db, 'users', firebaseUser.uid, 'private', 'info');
@@ -2230,16 +3276,20 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         const curPriv = pSnap.data() as UserPrivateInfo;
         const unified = (curPriv.cashBalance ?? 0) + (curPriv.bonusBalance ?? 0) + (curPriv.giftBalance ?? 0);
 
-        tx.update(privRef, {
-          cashBalance: unified + approvedPayout,
+        const nextCashCo = unified + approvedPayout;
+        const shouldPauseCo = !curPriv.highBalanceExempted && nextCashCo > balancePauseThreshold;
+        privCoPatch = {
+          cashBalance: nextCashCo,
           bonusBalance: 0,
           giftBalance: 0,
           totalWon: (curPriv.totalWon ?? 0) + approvedPayout,
+          ...(shouldPauseCo ? { bettingPaused: true } : {}),
           updatedAt: serverTimestamp(),
-        });
+        };
+        tx.update(privRef, privCoPatch);
 
         if (fullCashout) {
-          tx.update(betRef, {
+          betCoPatch = {
             status: 'cashed_out',
             payout: nextPartialTotal,
             cashedOutAmount: nextPartialTotal,
@@ -2247,18 +3297,39 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             cashoutCount: nextCount,
             cashedOutAt: serverTimestamp(),
             settledAt: serverTimestamp(),
-          });
+          };
+          tx.update(betRef, betCoPatch);
         } else {
-          tx.update(betRef, {
+          betCoPatch = {
             stake: Math.max(100, newRemainingStake),
             originalStake: curBet.originalStake ?? curBet.stake,
             potentialPayout: newPotentialPayout,
             partialCashoutTotal: nextPartialTotal,
             cashoutCount: nextCount,
             cashedOutAt: serverTimestamp(),
-          });
+          };
+          tx.update(betRef, betCoPatch);
         }
       });
+
+      const pubCoPatch = {
+        status: fullCashout ? 'cashed_out' : 'pending',
+        payout: fullCashout ? nextPartialTotal : 0,
+        cashedOutAmount: fullCashout ? nextPartialTotal : 0,
+        partialCashoutTotal: nextPartialTotal,
+        stake: fullCashout ? Math.max(100, bet.originalStake ?? bet.stake) : Math.max(100, newRemainingStake),
+        potentialPayout: fullCashout ? bet.potentialPayout : newPotentialPayout,
+        ...(fullCashout ? { settledAt: serverTimestamp() } : {}),
+      };
+      await updateDoc(doc(db, 'public_tickets', bet.id), pubCoPatch).catch(() => undefined);
+
+      if (privCoPatch && betCoPatch) {
+        void mirrorDocOps([
+          { type: 'update', segments: ['users', firebaseUser.uid, 'private', 'info'], data: privCoPatch },
+          { type: 'update', segments: ['bets', bet.id], data: betCoPatch },
+          { type: 'update', segments: ['public_tickets', bet.id], data: pubCoPatch },
+        ]);
+      }
 
       await writeTransaction({
         uid: firebaseUser.uid,
@@ -2272,16 +3343,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           ? `Credited TSh ${approvedPayout.toLocaleString()} instantly`
           : `Remaining active stake: TSh ${newRemainingStake.toLocaleString()}`,
       });
-
-      await updateDoc(doc(db, 'public_tickets', bet.id), {
-        status: fullCashout ? 'cashed_out' : 'pending',
-        payout: fullCashout ? nextPartialTotal : 0,
-        cashedOutAmount: fullCashout ? nextPartialTotal : 0,
-        partialCashoutTotal: nextPartialTotal,
-        stake: fullCashout ? Math.max(100, bet.originalStake ?? bet.stake) : Math.max(100, newRemainingStake),
-        potentialPayout: fullCashout ? bet.potentialPayout : newPotentialPayout,
-        ...(fullCashout ? { settledAt: serverTimestamp() } : {}),
-      }).catch(() => undefined);
 
       triggerCelebration({
         kind: 'cashout_completed',
@@ -2304,7 +3365,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         newPotentialPayout,
       };
     },
-    [firebaseUser, privateInfo, getAuthToken, writeTransaction, triggerCelebration, sendUserMessage],
+    [firebaseUser, privateInfo, balancePauseThreshold, getAuthToken, writeTransaction, triggerCelebration, sendUserMessage],
   );
 
   const placeCrashBet = useCallback(
@@ -2320,6 +3381,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       autoCashout?: number;
     }) => {
       if (!firebaseUser || !privateInfo) throw new Error('Sign in to play Crash.');
+      if (isBettingPausedByBalance) {
+        throw new Error(
+          balancePauseReason ||
+            `Betting is paused above TSh ${balancePauseThreshold.toLocaleString()}. Withdraw funds to reduce your balance to or below TSh ${balancePauseThreshold.toLocaleString()} to resume (depositing will not unlock).`,
+        );
+      }
       const cleanStake = Math.round(stake);
       if (cleanStake < 100) throw new Error('Minimum Crash bet is TSh 100.');
       const betId = makeId('cr');
@@ -2340,26 +3407,31 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         payload.autoCashout = autoCashout;
       }
 
+      const db = getActiveDb();
       try {
         await setDoc(doc(db, 'crash_bets', betId), payload);
+        void mirrorDocOps([{ type: 'set', segments: ['crash_bets', betId], data: payload, merge: true }]);
       } catch (err) {
         handleFirestoreError(err, OperationType.CREATE, `crash_bets/${betId}`);
       }
       return betId;
     },
-    [firebaseUser, privateInfo, deductWallet],
+    [firebaseUser, privateInfo, isBettingPausedByBalance, balancePauseReason, balancePauseThreshold, deductWallet],
   );
 
   const cashoutCrashBet = useCallback(
     async (betId: string, multiplier: number, payout: number) => {
       const cappedPayout = Math.min(effectiveLimits.maxWinAmount, Math.max(0, Math.round(payout)));
+      const db = getActiveDb();
+      const patch = {
+        status: 'cashed_out',
+        cashoutMultiplier: multiplier,
+        payout: cappedPayout,
+        settledAt: serverTimestamp(),
+      };
       try {
-        await updateDoc(doc(db, 'crash_bets', betId), {
-          status: 'cashed_out',
-          cashoutMultiplier: multiplier,
-          payout: cappedPayout,
-          settledAt: serverTimestamp(),
-        });
+        await updateDoc(doc(db, 'crash_bets', betId), patch);
+        void mirrorDocOps([{ type: 'update', segments: ['crash_bets', betId], data: patch }]);
         await creditWallet(cappedPayout, true);
         if (firebaseUser) {
           await writeTransaction({
@@ -2387,13 +3459,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const markCrashBetLost = useCallback(
     async (betId: string, crashPoint: number) => {
+      const db = getActiveDb();
+      const patch = {
+        status: 'crashed',
+        crashPoint,
+        payout: 0,
+        settledAt: serverTimestamp(),
+      };
       try {
-        await updateDoc(doc(db, 'crash_bets', betId), {
-          status: 'crashed',
-          crashPoint,
-          payout: 0,
-          settledAt: serverTimestamp(),
-        });
+        await updateDoc(doc(db, 'crash_bets', betId), patch);
+        void mirrorDocOps([{ type: 'update', segments: ['crash_bets', betId], data: patch }]);
         if (firebaseUser) {
           await sendUserMessage({
             uid: firebaseUser.uid,
@@ -2412,6 +3487,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const playCoinFlip = useCallback(
     async ({ choice, stake }: { choice: 'heads' | 'tails'; stake: number }) => {
       if (!firebaseUser || !privateInfo) throw new Error('Sign in to play Heads & Tails.');
+      if (isBettingPausedByBalance) {
+        throw new Error(
+          balancePauseReason ||
+            `Betting is paused above TSh ${balancePauseThreshold.toLocaleString()}. Withdraw funds to reduce your balance to or below TSh ${balancePauseThreshold.toLocaleString()} to resume (depositing will not unlock).`,
+        );
+      }
       const cleanStake = Math.round(stake);
       if (cleanStake < 100 || cleanStake > effectiveLimits.maxBetAmount) {
         throw new Error(`Dau lazima liwe kati ya TSh 100 na TSh ${effectiveLimits.maxBetAmount.toLocaleString()}.`);
@@ -2455,11 +3536,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         seed: result.seed,
       };
 
+      const db = getActiveDb();
+      const flipPayload = {
+        ...record,
+        createdAt: serverTimestamp(),
+      };
       try {
-        await setDoc(doc(db, 'coin_flips', betId), {
-          ...record,
-          createdAt: serverTimestamp(),
-        });
+        await setDoc(doc(db, 'coin_flips', betId), flipPayload);
+        void mirrorDocOps([{ type: 'set', segments: ['coin_flips', betId], data: flipPayload, merge: true }]);
         if (result.won && cappedPayout > 0) {
           await creditWallet(cappedPayout, true);
           await writeTransaction({
@@ -2486,6 +3570,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     [
       firebaseUser,
       privateInfo,
+      isBettingPausedByBalance,
+      balancePauseReason,
+      balancePauseThreshold,
       effectiveLimits.maxBetAmount,
       effectiveLimits.maxWinAmount,
       deductWallet,
@@ -2498,13 +3585,27 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const deductCasinoStake = useCallback(
     async (stake: number) => {
       if (!firebaseUser || !privateInfo) throw new Error('Sign in to play Casino.');
+      if (isBettingPausedByBalance) {
+        throw new Error(
+          balancePauseReason ||
+            `Betting is paused above TSh ${balancePauseThreshold.toLocaleString()}. Withdraw funds to reduce your balance to or below TSh ${balancePauseThreshold.toLocaleString()} to resume (depositing will not unlock).`,
+        );
+      }
       const cleanStake = Math.round(stake);
       if (cleanStake < 100 || cleanStake > effectiveLimits.maxBetAmount) {
         throw new Error(`Dau lazima liwe kati ya TSh 100 na TSh ${effectiveLimits.maxBetAmount.toLocaleString()}.`);
       }
       await deductWallet(cleanStake);
     },
-    [firebaseUser, privateInfo, effectiveLimits.maxBetAmount, deductWallet],
+    [
+      firebaseUser,
+      privateInfo,
+      isBettingPausedByBalance,
+      balancePauseReason,
+      balancePauseThreshold,
+      effectiveLimits.maxBetAmount,
+      deductWallet,
+    ],
   );
 
   const creditCasinoPayout = useCallback(
@@ -2534,6 +3635,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const enterJackpot = useCallback(
     async ({ jackpot, picks }: { jackpot: JackpotPool; picks: Record<string, '1' | 'X' | '2'> }) => {
       if (!firebaseUser || !account || !privateInfo) throw new Error('Sign in to enter Jackpots.');
+      if (isBettingPausedByBalance) {
+        throw new Error(
+          balancePauseReason ||
+            `Betting is paused above TSh ${balancePauseThreshold.toLocaleString()}. Withdraw funds to reduce your balance to or below TSh ${balancePauseThreshold.toLocaleString()} to resume (depositing will not unlock).`,
+        );
+      }
       if (jackpot.status !== 'open') {
         throw new Error('This jackpot pool is already settled.');
       }
@@ -2543,10 +3650,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       await deductWallet(jackpot.entryFee);
       const entryId = makeId('jpent');
       const poolDelta = Math.round(jackpot.entryFee * 0.75);
+      const db = getActiveDb();
       const jpRef = doc(db, 'jackpots', jackpot.id);
 
       try {
         const existingJpSnap = await getDoc(jpRef);
+        const mirrorOps: Parameters<typeof mirrorDocOps>[0] = [];
         if (!existingJpSnap.exists()) {
           const seedPayload: Record<string, unknown> = {
             id: jackpot.id,
@@ -2564,14 +3673,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           if (typeof jackpot.autoCreated === 'boolean') seedPayload.autoCreated = jackpot.autoCreated;
           if (typeof jackpot.endsAt === 'number') seedPayload.endsAt = jackpot.endsAt;
           await setDoc(jpRef, seedPayload);
+          mirrorOps.push({ type: 'set', segments: ['jackpots', jackpot.id], data: seedPayload, merge: true });
         } else {
           const curPool = Number((existingJpSnap.data() as JackpotPool).pool || jackpot.pool);
-          await updateDoc(jpRef, {
-            pool: curPool + poolDelta,
-          });
+          const jpPatch = { pool: curPool + poolDelta };
+          await updateDoc(jpRef, jpPatch);
+          mirrorOps.push({ type: 'update', segments: ['jackpots', jackpot.id], data: jpPatch });
         }
 
-        await setDoc(doc(db, 'jackpot_entries', entryId), {
+        const entryPayload = {
           id: entryId,
           jackpotId: jackpot.id,
           uid: firebaseUser.uid,
@@ -2582,7 +3692,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           payout: 0,
           status: 'pending',
           createdAt: serverTimestamp(),
-        });
+        };
+        await setDoc(doc(db, 'jackpot_entries', entryId), entryPayload);
+        mirrorOps.push({ type: 'set', segments: ['jackpot_entries', entryId], data: entryPayload, merge: true });
+        void mirrorDocOps(mirrorOps);
       } catch (err) {
         await creditWallet(jackpot.entryFee, false).catch(() => undefined);
         handleFirestoreError(err, OperationType.CREATE, `jackpot_entries/${entryId}`);
@@ -2603,12 +3716,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         kind: 'jackpot',
       });
     },
-    [firebaseUser, account, privateInfo, deductWallet, creditWallet, sendUserMessage],
+    [firebaseUser, account, privateInfo, isBettingPausedByBalance, balancePauseReason, balancePauseThreshold, deductWallet, creditWallet, sendUserMessage],
   );
 
   // Auto-settle pending Jackpot entries once daily/custom jackpots reach settled status with official results
   useEffect(() => {
     if (!authReady || !firebaseUser || !privateInfo || jackpots.length === 0) return;
+    const db = getActiveDb();
 
     // If Admin is signed in and a daily server jackpot settled while its Firestore mirror is still open, sync it
     if (isAdmin) {
@@ -2618,10 +3732,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             (s) => s.id === fsJp.id && s.status === 'settled' && s.results,
           );
           if (serverMatch?.results) {
-            void updateDoc(doc(db, 'jackpots', fsJp.id), {
+            const jpSettlePatch = {
               status: 'settled',
               results: serverMatch.results,
-            }).catch(() => undefined);
+            };
+            void updateDoc(doc(db, 'jackpots', fsJp.id), jpSettlePatch)
+              .then(() =>
+                mirrorDocOps([{ type: 'update', segments: ['jackpots', fsJp.id], data: jpSettlePatch }]),
+              )
+              .catch(() => undefined);
           }
         }
       }
@@ -2661,19 +3780,23 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       void (async () => {
         try {
           let settledNow = false;
+          const entrySettlePatch = {
+            correct: correctCount,
+            payout,
+            status: 'settled',
+          };
           await runTransaction(db, async (tx) => {
             const entRef = doc(db, 'jackpot_entries', entry.id);
             const snap = await tx.get(entRef);
             if (!snap.exists() || (snap.data() as JackpotEntryRecord).status !== 'pending') return;
-            tx.update(entRef, {
-              correct: correctCount,
-              payout,
-              status: 'settled',
-            });
+            tx.update(entRef, entrySettlePatch);
             settledNow = true;
           });
 
           if (!settledNow) return;
+          void mirrorDocOps([
+            { type: 'update', segments: ['jackpot_entries', entry.id], data: entrySettlePatch },
+          ]);
 
           if (payout > 0) {
             await creditWallet(payout, true);
@@ -2733,13 +3856,17 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     const claimable = referrals.filter((r) => r.status === 'pending');
     if (claimable.length === 0) return 0;
 
+    const db = getActiveDb();
     let total = 0;
+    const refMirrorOps: Parameters<typeof mirrorDocOps>[0] = [];
     for (const r of claimable) {
+      const patch = {
+        status: 'rewarded',
+        rewardAmount: REFERRAL_REWARD_AMOUNT,
+      };
       try {
-        await updateDoc(doc(db, 'referrals', r.id), {
-          status: 'rewarded',
-          rewardAmount: REFERRAL_REWARD_AMOUNT,
-        });
+        await updateDoc(doc(db, 'referrals', r.id), patch);
+        refMirrorOps.push({ type: 'update', segments: ['referrals', r.id], data: patch });
         total += REFERRAL_REWARD_AMOUNT;
       } catch (err) {
         handleFirestoreError(err, OperationType.UPDATE, `referrals/${r.id}`);
@@ -2747,20 +3874,35 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
 
     if (total > 0) {
+      let refPrivPatch: Record<string, unknown> | null = null;
       await runTransaction(db, async (tx) => {
         const privRef = doc(db, 'users', firebaseUser.uid, 'private', 'info');
         const snap = await tx.get(privRef);
         if (!snap.exists()) return;
         const cur = snap.data() as UserPrivateInfo;
         const unified = (cur.cashBalance ?? 0) + (cur.bonusBalance ?? 0) + (cur.giftBalance ?? 0);
-        tx.update(privRef, {
-          cashBalance: unified + total,
+        const nextBal = unified + total;
+        const shouldPauseRef = !cur.highBalanceExempted && nextBal > balancePauseThreshold;
+        refPrivPatch = {
+          cashBalance: nextBal,
           bonusBalance: 0,
           giftBalance: 0,
           referralEarnings: (cur.referralEarnings ?? 0) + total,
+          ...(shouldPauseRef ? { bettingPaused: true } : {}),
           updatedAt: serverTimestamp(),
-        });
+        };
+        tx.update(privRef, refPrivPatch);
       });
+      if (refPrivPatch) {
+        refMirrorOps.push({
+          type: 'update',
+          segments: ['users', firebaseUser.uid, 'private', 'info'],
+          data: refPrivPatch,
+        });
+      }
+      if (refMirrorOps.length > 0) {
+        void mirrorDocOps(refMirrorOps);
+      }
 
       await writeTransaction({
         uid: firebaseUser.uid,
@@ -2788,17 +3930,25 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       });
     }
     return total;
-  }, [firebaseUser, privateInfo, referrals, writeTransaction, triggerCelebration, sendUserMessage]);
+  }, [firebaseUser, privateInfo, referrals, balancePauseThreshold, writeTransaction, triggerCelebration, sendUserMessage]);
 
   const markNotificationRead = useCallback(async (notifId: string) => {
+    const db = getActiveDb();
     await updateDoc(doc(db, 'notifications', notifId), { read: true }).catch(() => undefined);
+    void mirrorDocOps([{ type: 'update', segments: ['notifications', notifId], data: { read: true } }]);
   }, []);
 
   const markAllNotificationsRead = useCallback(async () => {
+    const db = getActiveDb();
     const unread = notifications.filter((n) => !n.read);
     await Promise.all(
       unread.map((n) => updateDoc(doc(db, 'notifications', n.id), { read: true }).catch(() => undefined)),
     );
+    if (unread.length > 0) {
+      void mirrorDocOps(
+        unread.map((n) => ({ type: 'update' as const, segments: ['notifications', n.id], data: { read: true } })),
+      );
+    }
   }, [notifications]);
 
   const updateProfileInfo = useCallback(
@@ -2813,14 +3963,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         throw new Error('Enter a valid phone number (6-24 digits).');
       }
 
-      await updateDoc(doc(db, 'users', firebaseUser.uid), {
-        displayName: cleanName,
-        updatedAt: serverTimestamp(),
-      });
-      await updateDoc(doc(db, 'users', firebaseUser.uid, 'private', 'info'), {
-        phone: cleanPhone,
-        updatedAt: serverTimestamp(),
-      });
+      const db = getActiveDb();
+      const userPatch = { displayName: cleanName, updatedAt: serverTimestamp() };
+      const privPatch = { phone: cleanPhone, updatedAt: serverTimestamp() };
+      await updateDoc(doc(db, 'users', firebaseUser.uid), userPatch);
+      await updateDoc(doc(db, 'users', firebaseUser.uid, 'private', 'info'), privPatch);
+      void mirrorDocOps([
+        { type: 'update', segments: ['users', firebaseUser.uid], data: userPatch },
+        { type: 'update', segments: ['users', firebaseUser.uid, 'private', 'info'], data: privPatch },
+      ]);
 
       await sendUserMessage({
         uid: firebaseUser.uid,
@@ -2840,7 +3991,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (typeof patch.soundEnabled === 'boolean') setSoundEnabled(patch.soundEnabled);
 
       if (!firebaseUser) return;
-      await setDoc(doc(db, 'users', firebaseUser.uid, 'private', 'prefs'), {
+      const db = getActiveDb();
+      const prefsPayload = {
         uid: firebaseUser.uid,
         theme: next.theme,
         soundEnabled: next.soundEnabled,
@@ -2848,7 +4000,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         notifPayments: next.notifPayments,
         notifPromos: next.notifPromos,
         updatedAt: serverTimestamp(),
-      }).catch(() => undefined);
+      };
+      await setDoc(doc(db, 'users', firebaseUser.uid, 'private', 'prefs'), prefsPayload).catch(() => undefined);
+      void mirrorDocOps([
+        { type: 'set', segments: ['users', firebaseUser.uid, 'private', 'prefs'], data: prefsPayload, merge: true },
+      ]);
     },
     [firebaseUser, userPrefs, setThemePref, setSoundEnabled],
   );
@@ -2885,24 +4041,29 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         },
       ];
 
+      const db = getActiveDb();
+      const mirrorOps: Parameters<typeof mirrorDocOps>[0] = [];
       for (const p of pools) {
         if (p.slice.length < 4) continue;
+        const jpData = {
+          id: p.id,
+          title: p.title,
+          entryFee: p.entryFee,
+          pool: p.pool,
+          status: 'open',
+          matchIds: p.slice.map((m) => m.matchId),
+          matchLabels: p.slice.map((m) => m.label),
+          isPublic: true,
+          createdAt: serverTimestamp(),
+        };
         try {
-          await setDoc(doc(db, 'jackpots', p.id), {
-            id: p.id,
-            title: p.title,
-            entryFee: p.entryFee,
-            pool: p.pool,
-            status: 'open',
-            matchIds: p.slice.map((m) => m.matchId),
-            matchLabels: p.slice.map((m) => m.label),
-            isPublic: true,
-            createdAt: serverTimestamp(),
-          });
+          await setDoc(doc(db, 'jackpots', p.id), jpData);
+          mirrorOps.push({ type: 'set', segments: ['jackpots', p.id], data: jpData, merge: true });
         } catch {
           // Ignore duplicate seed
         }
       }
+      if (mirrorOps.length > 0) void mirrorDocOps(mirrorOps);
     },
     [firebaseUser, jackpots.length],
   );
@@ -2913,15 +4074,20 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       const cleanAmt = Math.round(amount);
       if (cleanAmt < 100 || cleanAmt > 10_000_000) throw new Error('Gift must be TSh 100 - 10,000,000.');
 
+      const db = getActiveDb();
       const privRef = doc(db, 'users', targetUid, 'private', 'info');
       const snap = await getDoc(privRef);
       if (!snap.exists()) throw new Error('Target user private wallet not found.');
       const cur = snap.data() as UserPrivateInfo;
-
-      await updateDoc(privRef, {
-        cashBalance: (cur.cashBalance ?? 0) + cleanAmt,
+      const nextCashGift = (cur.cashBalance ?? 0) + cleanAmt;
+      const totalAfterGift = nextCashGift + (cur.bonusBalance ?? 0) + (cur.giftBalance ?? 0);
+      const shouldPauseGift = !cur.highBalanceExempted && totalAfterGift > balancePauseThreshold;
+      const privPatch = {
+        cashBalance: nextCashGift,
+        ...(shouldPauseGift ? { bettingPaused: true } : {}),
         updatedAt: serverTimestamp(),
-      });
+      };
+      await updateDoc(privRef, privPatch);
 
       const logId = makeId('gift');
       const logPayload: Record<string, unknown> = {
@@ -2948,7 +4114,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       });
 
       const notifId = makeId('ntf');
-      await setDoc(doc(db, 'notifications', notifId), {
+      const notifPayload = {
         id: notifId,
         uid: targetUid,
         title: 'Admin Gift Credited',
@@ -2956,9 +4122,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         kind: 'gift',
         read: false,
         createdAt: serverTimestamp(),
-      });
+      };
+      await setDoc(doc(db, 'notifications', notifId), notifPayload);
+
+      void mirrorDocOps([
+        { type: 'update', segments: ['users', targetUid, 'private', 'info'], data: privPatch },
+        { type: 'set', segments: ['gift_logs', logId], data: logPayload, merge: true },
+        { type: 'set', segments: ['notifications', notifId], data: notifPayload, merge: true },
+      ]);
     },
-    [firebaseUser, isAdmin, writeTransaction],
+    [firebaseUser, isAdmin, balancePauseThreshold, writeTransaction],
   );
 
   const sendGiftToAllUsers = useCallback(
@@ -2967,8 +4140,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       const cleanAmt = Math.round(amount);
       if (cleanAmt < 100 || cleanAmt > 10_000_000) throw new Error('Gift must be TSh 100 - 10,000,000.');
 
-      const usersSnap = await getDocs(collection(db, 'users'));
+      const db = getActiveDb();
+      const usersSnap = await getDocs(query(collection(db, 'users'), limit(500)));
       let creditedCount = 0;
+      const mirrorOps: Parameters<typeof mirrorDocOps>[0] = [];
 
       for (const uDoc of usersSnap.docs) {
         const uid = uDoc.id;
@@ -2976,13 +4151,18 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         const pSnap = await getDoc(privRef);
         if (!pSnap.exists()) continue;
         const cur = pSnap.data() as UserPrivateInfo;
-        const batch = writeBatch(db);
-        batch.update(privRef, {
-          cashBalance: (cur.cashBalance ?? 0) + cleanAmt,
+        const nextCash = (cur.cashBalance ?? 0) + cleanAmt;
+        const nextTot = nextCash + (cur.bonusBalance ?? 0) + (cur.giftBalance ?? 0);
+        const shouldPause = !cur.highBalanceExempted && nextTot > balancePauseThreshold;
+        const privPatch = {
+          cashBalance: nextCash,
+          ...(shouldPause ? { bettingPaused: true } : {}),
           updatedAt: serverTimestamp(),
-        });
+        };
+        const batch = writeBatch(db);
+        batch.update(privRef, privPatch);
         const notifId = makeId('ntf');
-        batch.set(doc(db, 'notifications', notifId), {
+        const notifPayload = {
           id: notifId,
           uid,
           title: 'Platform Gift Drop',
@@ -2990,9 +4170,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           kind: 'gift',
           read: false,
           createdAt: serverTimestamp(),
-        });
+        };
+        batch.set(doc(db, 'notifications', notifId), notifPayload);
         const txId = makeId('tx');
-        batch.set(doc(db, 'transactions', txId), {
+        const txPayload = {
           id: txId,
           uid,
           type: 'gift',
@@ -3003,8 +4184,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           title: 'Platform Gift Drop',
           detail: note?.trim() || 'Platform-wide gift drop',
           createdAt: serverTimestamp(),
-        });
+        };
+        batch.set(doc(db, 'transactions', txId), txPayload);
         await batch.commit();
+        mirrorOps.push(
+          { type: 'update', segments: ['users', uid, 'private', 'info'], data: privPatch },
+          { type: 'set', segments: ['notifications', notifId], data: notifPayload, merge: true },
+          { type: 'set', segments: ['transactions', txId], data: txPayload, merge: true },
+        );
         creditedCount += 1;
       }
 
@@ -3019,21 +4206,45 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       };
       if (note?.trim()) logPayload.note = note.trim().slice(0, VALIDATION_LIMITS.noteMax);
       await setDoc(doc(db, 'gift_logs', logId), logPayload);
+      mirrorOps.push({ type: 'set', segments: ['gift_logs', logId], data: logPayload, merge: true });
+      void mirrorDocOps(mirrorOps);
 
       return creditedCount;
     },
-    [firebaseUser, isAdmin],
+    [firebaseUser, isAdmin, balancePauseThreshold],
   );
 
   const fetchUserBetsForAdmin = useCallback(
     async (targetUid: string): Promise<BetRecord[]> => {
       if (!firebaseUser || !isAdmin) throw new Error('Admin access required.');
-      const snap = await getDocs(query(collection(db, 'bets'), where('uid', '==', targetUid)));
-      const list = snap.docs.map((d) => d.data() as BetRecord);
-      list.sort((a, b) => String(b.id).localeCompare(String(a.id)));
-      return list;
+      if (!isMirrorFallbackActive()) {
+        try {
+          const db = getActiveDb();
+          const snap = await getDocs(
+            query(collection(db, 'bets'), where('uid', '==', targetUid), limit(80)),
+          );
+          const list = snap.docs.map((d) => d.data() as BetRecord);
+          list.sort((a, b) => String(b.id).localeCompare(String(a.id)));
+          return list;
+        } catch (err) {
+          if (!handleSilentlyOnDbFallback(err)) {
+            // continue to server mirror fallback
+          }
+        }
+      }
+      const token = await getAuthToken();
+      if (token) {
+        const res = await fetch(`/api/db/mirror/admin-user-bets/${encodeURIComponent(targetUid)}`, {
+          headers: { Authorization: `Bearer ${token}` },
+        }).catch(() => null);
+        if (res?.ok) {
+          const data = (await res.json()) as { bets?: BetRecord[] };
+          if (Array.isArray(data.bets)) return data.bets;
+        }
+      }
+      return [];
     },
-    [firebaseUser, isAdmin],
+    [firebaseUser, isAdmin, handleSilentlyOnDbFallback, getAuthToken],
   );
 
   const adjustUserBalance = useCallback(
@@ -3054,7 +4265,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (!cleanDelta || cleanDelta === 0) throw new Error('Adjustment amount must be non-zero.');
       if (cleanReason.length < 3) throw new Error('Provide a clear reason (at least 3 characters).');
 
+      const db = getActiveDb();
       let nextCash = 0;
+      let adjMirrorPatch: Record<string, unknown> | null = null;
       const privRef = doc(db, 'users', targetUid, 'private', 'info');
       await runTransaction(db, async (tx) => {
         const snap = await tx.get(privRef);
@@ -3067,11 +4280,21 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             `Cannot deduct TSh ${Math.abs(cleanDelta).toLocaleString()} — user cash balance is only TSh ${currentCash.toLocaleString()}.`,
           );
         }
-        tx.update(privRef, {
+        const totalAfterAdj = nextCash + (cur.bonusBalance ?? 0) + (cur.giftBalance ?? 0);
+        const shouldPauseAdj = !cur.highBalanceExempted && totalAfterAdj > balancePauseThreshold;
+        const shouldClearAdj = totalAfterAdj <= balancePauseThreshold && Boolean(cur.bettingPaused);
+        adjMirrorPatch = {
           cashBalance: nextCash,
+          ...(shouldPauseAdj ? { bettingPaused: true } : shouldClearAdj ? { bettingPaused: false } : {}),
           updatedAt: serverTimestamp(),
-        });
+        };
+        tx.update(privRef, adjMirrorPatch);
       });
+      if (adjMirrorPatch) {
+        void mirrorDocOps([
+          { type: 'update', segments: ['users', targetUid, 'private', 'info'], data: adjMirrorPatch },
+        ]);
+      }
 
       const refId = makeId('adj');
       await writeTransaction({
@@ -3094,16 +4317,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
       return nextCash;
     },
-    [firebaseUser, isAdmin, writeTransaction, sendUserMessage],
+    [firebaseUser, isAdmin, balancePauseThreshold, writeTransaction, sendUserMessage],
   );
 
   const setUserVerified = useCallback(
     async ({ targetUid, verified }: { targetUid: string; verified: boolean }) => {
       if (!firebaseUser || !isAdmin) throw new Error('Admin access required.');
-      await updateDoc(doc(db, 'users', targetUid), {
-        verified,
-        updatedAt: serverTimestamp(),
-      });
+      const db = getActiveDb();
+      const patch = { verified, updatedAt: serverTimestamp() };
+      await updateDoc(doc(db, 'users', targetUid), patch);
+      void mirrorDocOps([{ type: 'update', segments: ['users', targetUid], data: patch }]);
       await sendUserMessage({
         uid: targetUid,
         title: verified ? 'Account Verified' : 'Verification Removed',
@@ -3138,6 +4361,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         throw new Error('Primary system Admin cannot be modified.');
       }
 
+      const db = getActiveDb();
       if (grant) {
         const cleanPhone =
           targetPhone && VALIDATION_LIMITS.phonePattern.test(targetPhone.trim())
@@ -3152,12 +4376,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         if (targetEmail?.trim()) adminPayload.email = targetEmail.trim().slice(0, 120);
         if (targetName?.trim()) adminPayload.displayName = targetName.trim().slice(0, 64);
 
+        const userPatch = { role: 'admin', verified: true, updatedAt: serverTimestamp() };
         await setDoc(doc(db, 'admins', targetUid), adminPayload);
-        await updateDoc(doc(db, 'users', targetUid), {
-          role: 'admin',
-          verified: true,
-          updatedAt: serverTimestamp(),
-        });
+        await updateDoc(doc(db, 'users', targetUid), userPatch);
+        void mirrorDocOps([
+          { type: 'set', segments: ['admins', targetUid], data: adminPayload, merge: true },
+          { type: 'update', segments: ['users', targetUid], data: userPatch },
+        ]);
         await sendUserMessage({
           uid: targetUid,
           title: 'Admin Access Granted',
@@ -3165,11 +4390,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           kind: 'account',
         });
       } else {
+        const userPatch = { role: 'user', updatedAt: serverTimestamp() };
         await deleteDoc(doc(db, 'admins', targetUid));
-        await updateDoc(doc(db, 'users', targetUid), {
-          role: 'user',
-          updatedAt: serverTimestamp(),
-        });
+        await updateDoc(doc(db, 'users', targetUid), userPatch);
+        void mirrorDocOps([
+          { type: 'delete', segments: ['admins', targetUid] },
+          { type: 'update', segments: ['users', targetUid], data: userPatch },
+        ]);
         await sendUserMessage({
           uid: targetUid,
           title: 'Admin Access Revoked',
@@ -3216,14 +4443,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         return 1;
       }
 
-      const usersSnap = await getDocs(collection(db, 'users'));
+      const db = getActiveDb();
+      const usersSnap = await getDocs(query(collection(db, 'users'), limit(500)));
       let count = 0;
       let batch = writeBatch(db);
       let inBatch = 0;
+      const mirrorOps: Parameters<typeof mirrorDocOps>[0] = [];
 
       for (const uDoc of usersSnap.docs) {
         const notifId = makeId('ntf');
-        batch.set(doc(db, 'notifications', notifId), {
+        const payload = {
           id: notifId,
           uid: uDoc.id,
           title: cleanTitle,
@@ -3231,7 +4460,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           kind: 'announcement',
           read: false,
           createdAt: serverTimestamp(),
-        });
+        };
+        batch.set(doc(db, 'notifications', notifId), payload);
+        mirrorOps.push({ type: 'set', segments: ['notifications', notifId], data: payload, merge: true });
         count += 1;
         inBatch += 1;
         if (inBatch >= 400) {
@@ -3243,6 +4474,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (inBatch > 0) {
         await batch.commit();
       }
+      if (mirrorOps.length > 0) void mirrorDocOps(mirrorOps);
       return count;
     },
     [firebaseUser, isAdmin, sendUserMessage],
@@ -3256,8 +4488,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       matches: { matchId: string; label: string }[],
     ) => {
       if (!firebaseUser || !isAdmin) throw new Error('Admin access required.');
+      const db = getActiveDb();
       const jpId = makeId('jp');
-      await setDoc(doc(db, 'jackpots', jpId), {
+      const jpPayload = {
         id: jpId,
         title: title.trim().slice(0, 100),
         entryFee: Math.max(500, Math.round(entryFee)),
@@ -3267,7 +4500,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         matchLabels: matches.map((m) => m.label),
         isPublic: true,
         createdAt: serverTimestamp(),
-      });
+      };
+      await setDoc(doc(db, 'jackpots', jpId), jpPayload);
+      void mirrorDocOps([{ type: 'set', segments: ['jackpots', jpId], data: jpPayload, merge: true }]);
     },
     [firebaseUser, isAdmin],
   );
@@ -3275,12 +4510,159 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const settleJackpotPool = useCallback(
     async (jackpot: JackpotPool, results: Record<string, '1' | 'X' | '2'>) => {
       if (!firebaseUser || !isAdmin) throw new Error('Admin access required.');
-      await updateDoc(doc(db, 'jackpots', jackpot.id), {
-        status: 'settled',
-        results,
-      });
+      const db = getActiveDb();
+      const patch = { status: 'settled', results };
+      await updateDoc(doc(db, 'jackpots', jackpot.id), patch);
+      void mirrorDocOps([{ type: 'update', segments: ['jackpots', jackpot.id], data: patch }]);
     },
     [firebaseUser, isAdmin],
+  );
+
+  const setPredictorVisibility = useCallback(
+    async (predictorPublic: boolean) => {
+      if (!firebaseUser || !isAdmin) throw new Error('Admin access required.');
+      const token = await getAuthToken();
+      if (!token) throw new Error('Session expired.');
+
+      const res = await fetch('/api/admin/predictor/visibility', {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ predictorPublic }),
+      });
+      if (!res.ok) {
+        const d = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(d.error || 'Failed to update predictor website visibility.');
+      }
+
+      const db = getActiveDb();
+      const firestorePayload = {
+        ...paymentSettings,
+        id: 'payments',
+        predictorPublic: Boolean(predictorPublic),
+        balancePauseThreshold: paymentSettings.balancePauseThreshold ?? BALANCE_PAUSE_THRESHOLD,
+        updatedBy: firebaseUser.uid,
+        updatedAt: serverTimestamp(),
+      };
+      await setDoc(doc(db, 'platform_settings', 'payments'), firestorePayload).catch(() => undefined);
+      void mirrorDocOps([
+        { type: 'set', segments: ['platform_settings', 'payments'], data: firestorePayload, merge: true },
+      ]);
+      setPaymentSettings((prev) => ({
+        ...prev,
+        predictorPublic: Boolean(predictorPublic),
+        updatedAt: Date.now(),
+      }));
+    },
+    [firebaseUser, isAdmin, getAuthToken, paymentSettings],
+  );
+
+  const setUserBettingPause = useCallback(
+    async ({
+      targetUid,
+      paused,
+      exempt,
+      reason,
+    }: {
+      targetUid: string;
+      paused: boolean;
+      exempt?: boolean;
+      reason?: string;
+    }) => {
+      if (!firebaseUser || !isAdmin) throw new Error('Admin access required.');
+      const db = getActiveDb();
+      const privRef = doc(db, 'users', targetUid, 'private', 'info');
+      const patch: Record<string, unknown> = {
+        bettingPaused: paused,
+        updatedAt: serverTimestamp(),
+      };
+      if (typeof exempt === 'boolean') {
+        patch.highBalanceExempted = exempt;
+        if (exempt) {
+          patch.bettingPaused = false;
+        }
+      }
+      await updateDoc(privRef, patch);
+      void mirrorDocOps([
+        { type: 'update', segments: ['users', targetUid, 'private', 'info'], data: patch },
+      ]);
+      await sendUserMessage({
+        uid: targetUid,
+        title: exempt
+          ? '100M Betting Rule Exemption Granted'
+          : paused
+            ? 'Betting Paused (100M Balance Rule)'
+            : 'Betting Resumed on Your Account',
+        body:
+          reason?.trim() ||
+          (exempt
+            ? 'An administrator exempted your existing high-balance account from the 100,000,000 TZS betting pause rule so you can keep playing freely.'
+            : paused
+              ? `Your account betting has been paused under the TSh ${balancePauseThreshold.toLocaleString()} balance rule. Withdraw funds to reduce your balance to or below TSh ${balancePauseThreshold.toLocaleString()} to resume (depositing will not unlock).`
+              : 'Your account betting has been unlocked by an administrator. You can resume placing bets now.'),
+        kind: 'account',
+      });
+    },
+    [firebaseUser, isAdmin, balancePauseThreshold, sendUserMessage],
+  );
+
+  const bulkHandleHighBalanceUsers = useCallback(
+    async (mode: 'pause_all' | 'exempt_all'): Promise<{ scanned: number; updated: number }> => {
+      if (!firebaseUser || !isAdmin) throw new Error('Admin access required.');
+      const db = getActiveDb();
+      const usersSnap = await getDocs(query(collection(db, 'users'), limit(500)));
+      let scanned = 0;
+      let updated = 0;
+      const mirrorOps: Parameters<typeof mirrorDocOps>[0] = [];
+      for (const uDoc of usersSnap.docs) {
+        const uid = uDoc.id;
+        const privRef = doc(db, 'users', uid, 'private', 'info');
+        const pSnap = await getDoc(privRef);
+        if (!pSnap.exists()) continue;
+        scanned += 1;
+        const cur = pSnap.data() as UserPrivateInfo;
+        const bal = (cur.cashBalance ?? 0) + (cur.bonusBalance ?? 0) + (cur.giftBalance ?? 0);
+        if (bal <= balancePauseThreshold) continue;
+
+        if (mode === 'pause_all') {
+          if (cur.highBalanceExempted || cur.bettingPaused === true) continue;
+          const patch = {
+            bettingPaused: true,
+            updatedAt: serverTimestamp(),
+          };
+          await updateDoc(privRef, patch);
+          mirrorOps.push({ type: 'update', segments: ['users', uid, 'private', 'info'], data: patch });
+          await sendUserMessage({
+            uid,
+            title: 'Betting Paused (100M Balance Rule)',
+            body: `Your wallet holds TSh ${bal.toLocaleString()}, which exceeds our TSh ${balancePauseThreshold.toLocaleString()} balance rule. Withdraw funds to reduce your balance to or below TSh ${balancePauseThreshold.toLocaleString()} to resume betting (depositing will not unlock).`,
+            kind: 'account',
+          });
+          updated += 1;
+        } else {
+          if (cur.highBalanceExempted && cur.bettingPaused === false) continue;
+          const patch = {
+            highBalanceExempted: true,
+            bettingPaused: false,
+            updatedAt: serverTimestamp(),
+          };
+          await updateDoc(privRef, patch);
+          mirrorOps.push({ type: 'update', segments: ['users', uid, 'private', 'info'], data: patch });
+          await sendUserMessage({
+            uid,
+            title: 'High-Balance Account Assisted & Unlocked',
+            body: `Because your account held TSh ${bal.toLocaleString()} when the TSh ${balancePauseThreshold.toLocaleString()} rule took effect, an administrator granted exemption so you can continue betting without interruption.`,
+            kind: 'account',
+          });
+          updated += 1;
+        }
+      }
+      if (mirrorOps.length > 0) void mirrorDocOps(mirrorOps);
+      return { scanned, updated };
+    },
+    [firebaseUser, isAdmin, balancePauseThreshold, sendUserMessage],
   );
 
   return (
@@ -3306,6 +4688,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         notifications,
         paymentSettings,
         effectiveLimits,
+        isBettingPausedByBalance,
+        balancePauseReason,
+        dualDbStatus,
+        activeDbMode,
+        signInSecondaryDb,
         authError,
         clearAuthError,
         signInWithGoogle,
@@ -3345,6 +4732,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         sendAdminAnnouncement,
         createJackpotPool,
         settleJackpotPool,
+        setPredictorVisibility,
+        setUserBettingPause,
+        bulkHandleHighBalanceUsers,
       }}
     >
       {children}

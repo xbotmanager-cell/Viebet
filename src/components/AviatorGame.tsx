@@ -277,13 +277,15 @@ export function AviatorGame({
   isFavorite: boolean;
   onToggleFavorite: () => void;
   onCloseGame: () => void;
-  onOpenWallet: () => void;
+  onOpenWallet: (tab?: 'deposit' | 'withdraw') => void;
 }) {
   const {
     firebaseUser,
     account,
     privateInfo,
     crashBets,
+    isBettingPausedByBalance,
+    balancePauseReason,
     signInWithGoogle,
     placeCrashBet,
     cashoutCrashBet,
@@ -367,6 +369,19 @@ export function AviatorGame({
       }
       const srv = stateRef.current;
       if (!privateInfo || !srv) return;
+      if (isBettingPausedByBalance) {
+        updateSlot(slotId, {
+          autoBet: false,
+          queued: false,
+          msg: {
+            ok: false,
+            text:
+              balancePauseReason ||
+              'Betting paused. Withdraw funds to reduce your balance to or below 100,000,000 TZS to resume (depositing will not unlock).',
+          },
+        });
+        return;
+      }
 
       const cleanStake = Math.round(Number(cur.stake) || 0);
       if (cleanStake < 100 || cleanStake > 2_000_000) {
@@ -1171,6 +1186,24 @@ export function AviatorGame({
           </div>
         </div>
 
+        {isBettingPausedByBalance && (
+          <div className="rounded-xl border border-amber-400/50 bg-amber-500/15 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs">
+            <div className="min-w-0">
+              <div className="font-black text-amber-300">
+                Betting Paused — Balance Limit Reached
+              </div>
+              <div className="text-[11px] text-amber-100/90">{balancePauseReason}</div>
+            </div>
+            <button
+              type="button"
+              onClick={() => onOpenWallet('withdraw')}
+              className="rounded-lg bg-[#9CE800] px-3 py-1.5 text-[11px] font-black text-[#1B2023] hover:brightness-105 cursor-pointer shrink-0"
+            >
+              Withdraw to Resume
+            </button>
+          </div>
+        )}
+
         {/* Dual Bet Cards matching Screenshot 1 */}
         <div className={`grid grid-cols-1 ${showSlot2 ? 'lg:grid-cols-2' : ''} gap-2.5`}>
           {renderBetCard(1)}
@@ -1529,7 +1562,7 @@ export function AviatorGame({
 
           <button
             type="button"
-            onClick={onOpenWallet}
+            onClick={() => onOpenWallet('deposit')}
             className="px-4 py-2 rounded-lg bg-[#9CE800] hover:bg-[#ADFA0D] text-[#1B2023] text-xs font-black tracking-wide uppercase cursor-pointer"
           >
             {lang === 'sw' ? 'WEKA PESA' : 'DEPOSIT'}

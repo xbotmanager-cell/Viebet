@@ -15,7 +15,7 @@ interface FooterProps {
 }
 
 export function Footer({ onNavigate, onOpenWallet }: FooterProps) {
-  const { isAdmin } = useAuth();
+  const { isAdmin, effectiveLimits } = useAuth();
   const { lang, setLang, t } = useLanguage();
   const [deferredPrompt, setDeferredPrompt] = useState<BeforeInstallPromptEvent | null>(null);
   const [installTip, setInstallTip] = useState<string | null>(null);
@@ -164,6 +164,20 @@ export function Footer({ onNavigate, onOpenWallet }: FooterProps) {
                   {t('Crash Games', 'Michezo ya Crash')}
                 </button>
               </li>
+              {(effectiveLimits.predictorPublic || isAdmin) && (
+                <li>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onNavigate('predictor');
+                      window.scrollTo({ top: 0, behavior: 'smooth' });
+                    }}
+                    className="font-bold text-[#9CE800] hover:underline cursor-pointer"
+                  >
+                    VieBet Predictor & API
+                  </button>
+                </li>
+              )}
             </ul>
           </div>
 

@@ -57,6 +57,9 @@ const PAYMENT_SETTINGS_PATH = path.resolve(process.cwd(), '.viebet_payment_setti
 const BLACK_SYSTEM_STORE_PATH = path.resolve(process.cwd(), '.viebet_black_system.json');
 const MATCH_OUTCOMES_PATH = path.resolve(process.cwd(), '.viebet_match_outcomes.json');
 const JACKPOTS_STORE_PATH = path.resolve(process.cwd(), '.viebet_jackpots.json');
+const API_KEYS_STORE_PATH = path.resolve(process.cwd(), '.viebet_api_keys.json');
+const SECONDARY_DB_CONFIG_PATH = path.resolve(process.cwd(), '.viebet_secondary_firebase.json');
+const DB_MIRROR_STORE_PATH = path.resolve(process.cwd(), '.viebet_db_mirror.json');
 
 // Real-world standard match kickoff slots (EAT UTC+3) — strictly clean :00, :30, :45 minutes
 const WORLD_SLOTS_FOOTBALL: readonly [number, number][] = [
@@ -210,6 +213,26 @@ try {
   }
 } catch {
   // ignore corrupt outcome store
+}
+
+interface DbMirrorStore {
+  docs: Record<string, Record<string, unknown>>;
+  updatedAt: number;
+}
+
+let dbMirrorStore: DbMirrorStore = { docs: {}, updatedAt: Date.now() };
+try {
+  if (fs.existsSync(DB_MIRROR_STORE_PATH)) {
+    const parsed = JSON.parse(fs.readFileSync(DB_MIRROR_STORE_PATH, 'utf8')) as Partial<DbMirrorStore>;
+    if (parsed && parsed.docs && typeof parsed.docs === 'object' && !Array.isArray(parsed.docs)) {
+      dbMirrorStore = {
+        docs: parsed.docs,
+        updatedAt: Number(parsed.updatedAt) || Date.now(),
+      };
+    }
+  }
+} catch {
+  // start clean if corrupt
 }
 
 let outcomesPersistTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1643,11 +1666,12 @@ async function verifyAdminBearer(
     const r = await fetch(docUrl, {
       headers: { Authorization: `Bearer ${idToken}` },
     });
-    const allowed = r.ok;
+    const allowed = r.ok || (!r.ok && r.status === 429 && Boolean(dbMirrorStore.docs[`admins/${user.uid}`]));
     adminRoleCache.set(user.uid, { isAdmin: allowed, checkedAt: now });
     return allowed ? { ok: true, uid: user.uid, email: user.email } : { ok: false };
   } catch {
-    return { ok: false };
+    const mirrorAllowed = Boolean(dbMirrorStore.docs[`admins/${user.uid}`]);
+    return mirrorAllowed ? { ok: true, uid: user.uid, email: user.email } : { ok: false };
   }
 }
 
@@ -1682,6 +1706,8 @@ async function bootstrap() {
     maxBetAmount: number;
     blackSystemEnabled: boolean;
     blackSystemPct: number;
+    predictorPublic: boolean;
+    balancePauseThreshold: number;
     updatedAt: number;
   }
 
@@ -1695,6 +1721,8 @@ async function bootstrap() {
     maxBetAmount: 2_000_000,
     blackSystemEnabled: false,
     blackSystemPct: 30,
+    predictorPublic: true,
+    balancePauseThreshold: 100_000_000,
     updatedAt: 0,
   };
 
@@ -1728,6 +1756,10 @@ async function bootstrap() {
           blackSystemPct: Number.isFinite(Number(saved.blackSystemPct))
             ? Math.min(95, Math.max(1, Math.round(Number(saved.blackSystemPct))))
             : 30,
+          predictorPublic: saved.predictorPublic !== false,
+          balancePauseThreshold: Number.isFinite(Number(saved.balancePauseThreshold))
+            ? Math.max(100_000, Math.round(Number(saved.balancePauseThreshold)))
+            : 100_000_000,
           updatedAt: Number(saved.updatedAt) || 0,
         };
       }
@@ -1766,6 +1798,8 @@ async function bootstrap() {
       maxBetAmount: maxBet,
       blackSystemEnabled: paymentSettings.blackSystemEnabled,
       blackSystemPct: paymentSettings.blackSystemPct || 30,
+      predictorPublic: paymentSettings.predictorPublic,
+      balancePauseThreshold: paymentSettings.balancePauseThreshold || 100_000_000,
     };
   }
 
@@ -2834,6 +2868,70 @@ async function bootstrap() {
     });
   });
 
+  // --- Shared Deterministic Casino Seed Queue (Predictor <-> Live Game Sync) ---
+  interface QueuedCasinoSeed {
+    predictionId: string;
+    gameId: string;
+    seed: string;
+    seedHash: string;
+    params: Record<string, unknown>;
+    createdAt: number;
+  }
+  const nextCasinoSeeds = new Map<string, QueuedCasinoSeed>();
+
+  function normalizeCasinoGameId(raw: string): string {
+    const clean = raw.trim().toLowerCase();
+    if (clean === 'heads-tails' || clean === 'coin-flip') return 'coinflip';
+    if (clean === 'crash') return 'aviator';
+    return clean;
+  }
+
+  function seedUInt(seed: string, counter: number): number {
+    const h = createHash('sha256').update(`${seed}:u:${counter}`).digest();
+    return h.readUInt32BE(0);
+  }
+
+  function seedFloat(seed: string, counter: number): number {
+    return seedUInt(seed, counter) / 0x1_0000_0000;
+  }
+
+  function peekOrCreateCasinoSeed(
+    rawGameId: string,
+    params: Record<string, unknown> = {},
+    forceNew = false,
+  ): QueuedCasinoSeed {
+    const gameId = normalizeCasinoGameId(rawGameId);
+    const existing = nextCasinoSeeds.get(gameId);
+    if (existing && !forceNew) {
+      if (Object.keys(params).length > 0) {
+        existing.params = { ...existing.params, ...params };
+      }
+      return existing;
+    }
+    const seed = randomBytes(32).toString('hex');
+    const entry: QueuedCasinoSeed = {
+      predictionId: `pred_${gameId}_${Date.now()}_${randomBytes(3).toString('hex')}`,
+      gameId,
+      seed,
+      seedHash: sha256(seed),
+      params,
+      createdAt: Date.now(),
+    };
+    nextCasinoSeeds.set(gameId, entry);
+    return entry;
+  }
+
+  function consumeCasinoSeed(rawGameId: string): { seed: string; seedHash: string; params: Record<string, unknown> } {
+    const gameId = normalizeCasinoGameId(rawGameId);
+    const queued = nextCasinoSeeds.get(gameId);
+    if (queued) {
+      nextCasinoSeeds.delete(gameId);
+      return { seed: queued.seed, seedHash: queued.seedHash, params: queued.params };
+    }
+    const seed = randomBytes(32).toString('hex');
+    return { seed, seedHash: sha256(seed), params: {} };
+  }
+
   // Provably Fair Heads & Tails Coin Flip Casino Endpoint
   app.post('/api/casino/coinflip', (req, res) => {
     const { choice, stake } = req.body ?? {};
@@ -2842,8 +2940,7 @@ async function bootstrap() {
       res.status(400).json({ error: `Chagua Heads au Tails na dau 100 - ${maxBet.toLocaleString()} TZS.` });
       return;
     }
-    const seed = randomBytes(32).toString('hex');
-    const seedHash = sha256(seed);
+    const { seed, seedHash } = consumeCasinoSeed('coinflip');
     const rollByte = parseInt(seedHash.slice(0, 8), 16);
     const outcome: 'heads' | 'tails' = rollByte % 2 === 0 ? 'heads' : 'tails';
     const multiplier = 1.96;
@@ -2900,6 +2997,17 @@ async function bootstrap() {
     return Math.min(250, Math.round(mult * 100) / 100);
   }
 
+  function buildMinesBoardFromSeed(seed: string, minesCount: number): { mineSet: Set<number>; minePositions: number[]; safeTiles: number[] } {
+    const indices = Array.from({ length: 25 }, (_, i) => i);
+    for (let i = indices.length - 1; i > 0; i--) {
+      const j = seedUInt(seed, 10 + i) % (i + 1);
+      [indices[i], indices[j]] = [indices[j], indices[i]];
+    }
+    const minePositions = indices.slice(0, minesCount).sort((a, b) => a - b);
+    const safeTiles = indices.slice(minesCount).sort((a, b) => a - b);
+    return { mineSet: new Set(minePositions), minePositions, safeTiles };
+  }
+
   app.post('/api/casino/mines/start', (req, res) => {
     const stake = Math.round(Number(req.body?.stake) || 0);
     const minesCount = Math.min(12, Math.max(1, Math.round(Number(req.body?.minesCount) || 3)));
@@ -2908,12 +3016,8 @@ async function bootstrap() {
       res.status(400).json({ error: `Dau lazima liwe kati ya 100 na ${maxBet.toLocaleString()} TZS.` });
       return;
     }
-    const indices = Array.from({ length: 25 }, (_, i) => i);
-    for (let i = indices.length - 1; i > 0; i--) {
-      const j = randomBytes(4).readUInt32BE(0) % (i + 1);
-      [indices[i], indices[j]] = [indices[j], indices[i]];
-    }
-    const mineSet = new Set(indices.slice(0, minesCount));
+    const { seed } = consumeCasinoSeed('mines');
+    const { mineSet } = buildMinesBoardFromSeed(seed, minesCount);
     const id = `ms_${Date.now()}_${randomBytes(4).toString('hex')}`;
     if (minesSessions.size > 300) {
       const oldest = minesSessions.keys().next().value;
@@ -3182,20 +3286,58 @@ async function bootstrap() {
     return { handName: 'High Card', multiplier: 0, winningIndices: [] };
   }
 
-  app.post('/api/casino/play', (req, res) => {
-    const gameId = typeof req.body?.gameId === 'string' ? req.body.gameId : '';
-    const stake = Math.round(Number(req.body?.stake) || 0);
-    const maxBet = getEffectivePaymentLimits().maxBetAmount;
-    if (stake < 100 || stake > maxBet) {
-      res.status(400).json({ error: `Dau lazima liwe kati ya 100 na ${maxBet.toLocaleString()} TZS.` });
-      return;
+  function createShuffledDeckFromSeed(seed: string): CardItem[] {
+    const suits: ('S' | 'H' | 'D' | 'C')[] = ['S', 'H', 'D', 'C'];
+    const labels = ['', 'A', '2', '3', '4', '5', '6', '7', '8', '9', '10', 'J', 'Q', 'K'];
+    const deck: CardItem[] = [];
+    for (const s of suits) {
+      for (let r = 1; r <= 13; r++) {
+        deck.push({ rank: r, suit: s, label: labels[r] });
+      }
     }
+    for (let i = deck.length - 1; i > 0; i--) {
+      const j = seedUInt(seed, 50 + i) % (i + 1);
+      [deck[i], deck[j]] = [deck[j], deck[i]];
+    }
+    return deck;
+  }
+
+  function pickWeightedSlotSymbolFromSeed(seed: string, counter: number): string {
+    const roll = seedUInt(seed, counter) % 100;
+    let acc = 0;
+    for (let i = 0; i < SLOT_SYMBOLS.length; i++) {
+      acc += SLOT_WEIGHTS[i];
+      if (roll < acc) return SLOT_SYMBOLS[i];
+    }
+    return 'PLUM';
+  }
+
+  function runInstantCasinoRound(
+    rawGameId: string,
+    seed: string,
+    stake: number,
+    params: Record<string, unknown>,
+  ): { status: number; body: Record<string, unknown> } {
+    const gameId = normalizeCasinoGameId(rawGameId);
+    const seedHash = sha256(seed);
 
     if (gameId === 'slot777') {
       const reels: string[][] = [
-        [pickWeightedSlotSymbol(), pickWeightedSlotSymbol(), pickWeightedSlotSymbol()],
-        [pickWeightedSlotSymbol(), pickWeightedSlotSymbol(), pickWeightedSlotSymbol()],
-        [pickWeightedSlotSymbol(), pickWeightedSlotSymbol(), pickWeightedSlotSymbol()],
+        [
+          pickWeightedSlotSymbolFromSeed(seed, 0),
+          pickWeightedSlotSymbolFromSeed(seed, 1),
+          pickWeightedSlotSymbolFromSeed(seed, 2),
+        ],
+        [
+          pickWeightedSlotSymbolFromSeed(seed, 3),
+          pickWeightedSlotSymbolFromSeed(seed, 4),
+          pickWeightedSlotSymbolFromSeed(seed, 5),
+        ],
+        [
+          pickWeightedSlotSymbolFromSeed(seed, 6),
+          pickWeightedSlotSymbolFromSeed(seed, 7),
+          pickWeightedSlotSymbolFromSeed(seed, 8),
+        ],
       ];
       const lines: number[][] = [
         [0, 1, 2],
@@ -3219,19 +3361,14 @@ async function bootstrap() {
         winLines.push(1);
       }
       const payout = Math.round(stake * totalMult);
-      res.json({
-        gameId,
-        reels,
-        winLines,
-        multiplier: totalMult,
-        won: payout > 0,
-        payout,
-      });
-      return;
+      return {
+        status: 200,
+        body: { gameId, seedHash, reels, winLines, multiplier: totalMult, won: payout > 0, payout },
+      };
     }
 
     if (gameId === 'wheel') {
-      const r = (randomBytes(4).readUInt32BE(0) / 0xffffffff) * 100;
+      const r = seedFloat(seed, 0) * 100;
       let acc = 0;
       let segIdx = 0;
       for (let i = 0; i < WHEEL_WEIGHTS.length; i++) {
@@ -3243,75 +3380,77 @@ async function bootstrap() {
       }
       const seg = WHEEL_SEGMENTS[segIdx];
       const payout = Math.round(stake * seg.mult);
-      res.json({
-        gameId,
-        segmentIndex: segIdx,
-        label: seg.label,
-        multiplier: seg.mult,
-        won: payout > 0,
-        payout,
-      });
-      return;
+      return {
+        status: 200,
+        body: { gameId, seedHash, segmentIndex: segIdx, label: seg.label, multiplier: seg.mult, won: payout > 0, payout },
+      };
     }
 
     if (gameId === 'dice') {
-      const target = Math.min(95, Math.max(5, Math.round(Number(req.body?.target) || 50)));
-      const direction: 'over' | 'under' = req.body?.direction === 'under' ? 'under' : 'over';
-      const roll = Math.round((randomBytes(4).readUInt32BE(0) / 0xffffffff) * 10000) / 100;
+      const target = Math.min(95, Math.max(5, Math.round(Number(params?.target) || 50)));
+      const direction: 'over' | 'under' = params?.direction === 'under' ? 'under' : 'over';
+      const roll = Math.round(seedFloat(seed, 0) * 10000) / 100;
       const winChance = direction === 'over' ? 100 - target : target;
       const mult = Math.round((97 / Math.max(2, winChance)) * 100) / 100;
       const won = direction === 'over' ? roll > target : roll < target;
       const payout = won ? Math.round(stake * mult) : 0;
-      res.json({
-        gameId,
-        roll,
-        target,
-        direction,
-        multiplier: won ? mult : 0,
-        offerMultiplier: mult,
-        won,
-        payout,
-      });
-      return;
+      return {
+        status: 200,
+        body: {
+          gameId,
+          seedHash,
+          roll,
+          target,
+          direction,
+          recommendedDirection: roll >= 50 ? 'over' : 'under',
+          multiplier: won ? mult : 0,
+          offerMultiplier: mult,
+          won,
+          payout,
+        },
+      };
     }
 
     if (['jetx', 'air-ace', 'navigator', 'fury-flight'].includes(gameId)) {
-      const targetMult = Math.min(1000, Math.max(1.05, Number(req.body?.targetMultiplier) || 2.0));
-      const hInt = parseInt(randomBytes(7).toString('hex').slice(0, 13), 16);
+      const targetMult = Math.min(1000, Math.max(1.05, Number(params?.targetMultiplier) || 2.0));
+      const hInt = parseInt(sha256(`${seed}:flight`).slice(0, 13), 16);
       const r = hInt / 0x10000000000000;
       const rawCrash = hInt % 50 === 0 ? 1.0 : Math.floor(97 / Math.max(0.000001, 1 - r)) / 100;
       const maxCap = gameId === 'jetx' ? 1_000_000 : 10_000;
       const crashPoint = Math.min(maxCap, Math.max(1.0, rawCrash));
       const won = crashPoint >= targetMult;
       const payout = won ? Math.round(stake * targetMult) : 0;
-      res.json({
-        gameId,
-        crashPoint,
-        targetMultiplier: targetMult,
-        multiplier: won ? targetMult : 0,
-        won,
-        payout,
-      });
-      return;
+      return {
+        status: 200,
+        body: {
+          gameId,
+          seedHash,
+          crashPoint,
+          safeCashoutTarget: Math.max(1.01, Math.round(Math.min(crashPoint * 0.85, crashPoint - 0.05) * 100) / 100),
+          targetMultiplier: targetMult,
+          multiplier: won ? targetMult : 0,
+          won,
+          payout,
+        },
+      };
     }
 
     if (gameId === 'roulette') {
-      const rawBets = Array.isArray(req.body?.bets) ? req.body.bets : [];
+      const rawBets = Array.isArray(params?.bets) ? params.bets : [{ type: 'red', amount: stake }];
       if (rawBets.length === 0) {
-        res.status(400).json({ error: 'Place at least one chip on the roulette table.' });
-        return;
+        return { status: 400, body: { error: 'Place at least one chip on the roulette table.' } };
       }
-      const pocket = randomBytes(4).readUInt32BE(0) % 37;
+      const pocket = seedUInt(seed, 0) % 37;
       const color: 'green' | 'red' | 'black' =
         pocket === 0 ? 'green' : ROULETTE_RED_NUMS.has(pocket) ? 'red' : 'black';
       let payout = 0;
       let sumCheck = 0;
       for (const b of rawBets) {
-        const amt = Math.round(Number(b?.amount) || 0);
+        const amt = Math.round(Number((b as Record<string, unknown>)?.amount) || 0);
         if (amt <= 0) continue;
         sumCheck += amt;
-        const type = String(b?.type || '');
-        if (type === 'straight' && Number(b?.value) === pocket) payout += amt * 36;
+        const type = String((b as Record<string, unknown>)?.type || '');
+        if (type === 'straight' && Number((b as Record<string, unknown>)?.value) === pocket) payout += amt * 36;
         else if (type === 'red' && color === 'red') payout += amt * 2;
         else if (type === 'black' && color === 'black') payout += amt * 2;
         else if (type === 'even' && pocket > 0 && pocket % 2 === 0) payout += amt * 2;
@@ -3323,63 +3462,57 @@ async function bootstrap() {
         else if (type === 'dozen3' && pocket >= 25 && pocket <= 36) payout += amt * 3;
       }
       if (sumCheck <= 0) {
-        res.status(400).json({ error: 'Invalid roulette bets.' });
-        return;
+        return { status: 400, body: { error: 'Invalid roulette bets.' } };
       }
-      res.json({
-        gameId,
-        pocket,
-        color,
-        payout,
-        won: payout > 0,
-        multiplier: Math.round((payout / Math.max(1, stake)) * 100) / 100,
-      });
-      return;
+      return {
+        status: 200,
+        body: {
+          gameId,
+          seedHash,
+          pocket,
+          color,
+          parity: pocket === 0 ? 'zero' : pocket % 2 === 0 ? 'even' : 'odd',
+          dozen: pocket === 0 ? 0 : Math.ceil(pocket / 12),
+          payout,
+          won: payout > 0,
+          multiplier: Math.round((payout / Math.max(1, stake)) * 100) / 100,
+        },
+      };
     }
 
     if (gameId === 'plinko') {
-      const rowsReq = Number(req.body?.rows);
+      const rowsReq = Number(params?.rows);
       const rows = rowsReq === 8 || rowsReq === 14 ? rowsReq : 12;
       const risk: 'low' | 'medium' | 'high' =
-        req.body?.risk === 'low' || req.body?.risk === 'high' ? req.body.risk : 'medium';
-      const path: (0 | 1)[] = [];
+        params?.risk === 'low' || params?.risk === 'high' ? params.risk : 'medium';
+      const pathArr: (0 | 1)[] = [];
       let bucketIndex = 0;
       for (let i = 0; i < rows; i++) {
-        const dir: 0 | 1 = (randomBytes(1)[0] & 1) === 1 ? 1 : 0;
-        path.push(dir);
+        const dir: 0 | 1 = (seedUInt(seed, 10 + i) & 1) === 1 ? 1 : 0;
+        pathArr.push(dir);
         bucketIndex += dir;
       }
       const mult = PLINKO_TABLES[rows][risk][bucketIndex] ?? 1;
       const payout = Math.round(stake * mult);
-      res.json({
-        gameId,
-        rows,
-        risk,
-        path,
-        bucketIndex,
-        multiplier: mult,
-        payout,
-        won: payout > stake,
-      });
-      return;
+      return {
+        status: 200,
+        body: { gameId, seedHash, rows, risk, path: pathArr, bucketIndex, multiplier: mult, payout, won: payout > stake },
+      };
     }
 
     if (gameId === 'keno') {
-      const picksRaw: unknown[] = Array.isArray(req.body?.picks) ? req.body.picks : [];
+      const picksRaw: unknown[] = Array.isArray(params?.picks) ? params.picks : [1, 7, 14, 21, 28];
       const picks: number[] = [
         ...new Set<number>(
-          picksRaw
-            .map((n) => Math.round(Number(n)))
-            .filter((n: number) => n >= 1 && n <= 40),
+          picksRaw.map((n) => Math.round(Number(n))).filter((n: number) => n >= 1 && n <= 40),
         ),
       ].slice(0, 10);
       if (picks.length === 0) {
-        res.status(400).json({ error: 'Select 1 to 10 numbers on the Keno board.' });
-        return;
+        return { status: 400, body: { error: 'Select 1 to 10 numbers on the Keno board.' } };
       }
       const pool = Array.from({ length: 40 }, (_, i) => i + 1);
       for (let i = pool.length - 1; i > 0; i--) {
-        const j = randomBytes(4).readUInt32BE(0) % (i + 1);
+        const j = seedUInt(seed, 10 + i) % (i + 1);
         [pool[i], pool[j]] = [pool[j], pool[i]];
       }
       const drawn = pool.slice(0, 10).sort((a, b) => a - b);
@@ -3387,22 +3520,16 @@ async function bootstrap() {
       const hits = picks.filter((n) => drawnSet.has(n));
       const mult = KENO_PAYTABLES[picks.length]?.[hits.length] ?? 0;
       const payout = Math.round(stake * mult);
-      res.json({
-        gameId,
-        picks,
-        drawn,
-        hits,
-        multiplier: mult,
-        payout,
-        won: payout > 0,
-      });
-      return;
+      return {
+        status: 200,
+        body: { gameId, seedHash, picks, drawn, hits, multiplier: mult, payout, won: payout > 0 },
+      };
     }
 
     if (gameId === 'baccarat') {
       const betOn: 'player' | 'banker' | 'tie' =
-        req.body?.betOn === 'banker' || req.body?.betOn === 'tie' ? req.body.betOn : 'player';
-      const deck = createShuffledDeck();
+        params?.betOn === 'banker' || params?.betOn === 'tie' ? params.betOn : 'player';
+      const deck = createShuffledDeckFromSeed(seed);
       const playerCards = [deck[0], deck[2]];
       const bankerCards = [deck[1], deck[3]];
       let cursor = 4;
@@ -3445,27 +3572,30 @@ async function bootstrap() {
       if (outcome === betOn) {
         mult = betOn === 'player' ? 2 : betOn === 'banker' ? 1.95 : 9;
       } else if (outcome === 'tie' && (betOn === 'player' || betOn === 'banker')) {
-        mult = 1; // Push refund on tie
+        mult = 1;
       }
       const payout = Math.round(stake * mult);
-      res.json({
-        gameId,
-        betOn,
-        playerCards,
-        bankerCards,
-        playerScore: pScore,
-        bankerScore: bScore,
-        outcome,
-        multiplier: mult,
-        payout,
-        won: payout > stake,
-        push: outcome === 'tie' && betOn !== 'tie',
-      });
-      return;
+      return {
+        status: 200,
+        body: {
+          gameId,
+          seedHash,
+          betOn,
+          playerCards,
+          bankerCards,
+          playerScore: pScore,
+          bankerScore: bScore,
+          outcome,
+          multiplier: mult,
+          payout,
+          won: payout > stake,
+          push: outcome === 'tie' && betOn !== 'tie',
+        },
+      };
     }
 
     if (gameId === 'scratch') {
-      const r = (randomBytes(4).readUInt32BE(0) / 0xffffffff) * 100;
+      const r = seedFloat(seed, 0) * 100;
       let winSym: string | null = null;
       if (r < 0.7) winSym = 'CROWN';
       else if (r < 2.2) winSym = 'DIAMOND';
@@ -3475,11 +3605,12 @@ async function bootstrap() {
       else if (r < 42) winSym = 'RING';
 
       const grid: string[] = [];
+      let counter = 10;
       if (winSym) {
         const others = SCRATCH_SYMBOLS.filter((s) => s !== winSym);
         const pos = [0, 1, 2, 3, 4, 5, 6, 7, 8];
         for (let i = pos.length - 1; i > 0; i--) {
-          const j = randomBytes(4).readUInt32BE(0) % (i + 1);
+          const j = seedUInt(seed, counter++) % (i + 1);
           [pos[i], pos[j]] = [pos[j], pos[i]];
         }
         const winSet = new Set(pos.slice(0, 3));
@@ -3489,7 +3620,7 @@ async function bootstrap() {
             grid.push(winSym);
           } else {
             const availFill = others.filter((s) => (counts[s] ?? 0) < 2);
-            const pick = availFill[randomBytes(1)[0] % availFill.length];
+            const pick = availFill[seedUInt(seed, counter++) % availFill.length];
             counts[pick] = (counts[pick] ?? 0) + 1;
             grid.push(pick);
           }
@@ -3498,49 +3629,39 @@ async function bootstrap() {
         const counts: Record<string, number> = {};
         for (let i = 0; i < 9; i++) {
           const availFill = SCRATCH_SYMBOLS.filter((s) => (counts[s] ?? 0) < 2);
-          const pick = availFill[randomBytes(1)[0] % availFill.length];
+          const pick = availFill[seedUInt(seed, counter++) % availFill.length];
           counts[pick] = (counts[pick] ?? 0) + 1;
           grid.push(pick);
         }
       }
       const mult = winSym ? SCRATCH_MULTS[winSym] : 0;
       const payout = Math.round(stake * mult);
-      res.json({
-        gameId,
-        grid,
-        winningSymbol: winSym,
-        multiplier: mult,
-        payout,
-        won: payout > 0,
-      });
-      return;
+      return {
+        status: 200,
+        body: { gameId, seedHash, grid, winningSymbol: winSym, multiplier: mult, payout, won: payout > 0 },
+      };
     }
 
     if (gameId === 'limbo') {
-      const targetMult = Math.min(5000, Math.max(1.01, Number(req.body?.targetMultiplier) || 2.0));
-      const hInt = parseInt(randomBytes(7).toString('hex').slice(0, 13), 16);
+      const targetMult = Math.min(5000, Math.max(1.01, Number(params?.targetMultiplier) || 2.0));
+      const hInt = parseInt(sha256(`${seed}:limbo`).slice(0, 13), 16);
       const r = hInt / 0x10000000000000;
       const raw = hInt % 33 === 0 ? 1.0 : Math.floor(97 / Math.max(0.0001, 1 - r)) / 100;
       const resultMultiplier = Math.min(5000, Math.max(1.0, raw));
       const won = resultMultiplier >= targetMult;
       const payout = won ? Math.round(stake * targetMult) : 0;
-      res.json({
-        gameId,
-        resultMultiplier,
-        targetMultiplier: targetMult,
-        multiplier: won ? targetMult : 0,
-        payout,
-        won,
-      });
-      return;
+      return {
+        status: 200,
+        body: { gameId, seedHash, resultMultiplier, targetMultiplier: targetMult, multiplier: won ? targetMult : 0, payout, won },
+      };
     }
 
     if (gameId === 'sicbo') {
-      const betType = String(req.body?.betType || 'big');
-      const targetTotal = Math.min(17, Math.max(4, Math.round(Number(req.body?.targetTotal) || 10)));
-      const d1 = (randomBytes(1)[0] % 6) + 1;
-      const d2 = (randomBytes(1)[0] % 6) + 1;
-      const d3 = (randomBytes(1)[0] % 6) + 1;
+      const betType = String(params?.betType || 'big');
+      const targetTotal = Math.min(17, Math.max(4, Math.round(Number(params?.targetTotal) || 10)));
+      const d1 = (seedUInt(seed, 0) % 6) + 1;
+      const d2 = (seedUInt(seed, 1) % 6) + 1;
+      const d3 = (seedUInt(seed, 2) % 6) + 1;
       const total = d1 + d2 + d3;
       const isTriple = d1 === d2 && d2 === d3;
 
@@ -3562,20 +3683,37 @@ async function bootstrap() {
       else if (betType === 'total' && total === targetTotal) mult = totalOdds[targetTotal] ?? 7;
 
       const payout = Math.round(stake * mult);
-      res.json({
-        gameId,
-        dice: [d1, d2, d3],
-        total,
-        isTriple,
-        betType,
-        multiplier: mult,
-        payout,
-        won: payout > 0,
-      });
-      return;
+      return {
+        status: 200,
+        body: {
+          gameId,
+          seedHash,
+          dice: [d1, d2, d3],
+          total,
+          isTriple,
+          recommendedCall: isTriple ? 'any_triple' : total >= 11 ? 'big' : 'small',
+          betType,
+          multiplier: mult,
+          payout,
+          won: payout > 0,
+        },
+      };
     }
 
-    res.status(400).json({ error: 'Unknown casino game.' });
+    return { status: 400, body: { error: 'Unknown casino game.' } };
+  }
+
+  app.post('/api/casino/play', (req, res) => {
+    const gameId = typeof req.body?.gameId === 'string' ? req.body.gameId : '';
+    const stake = Math.round(Number(req.body?.stake) || 0);
+    const maxBet = getEffectivePaymentLimits().maxBetAmount;
+    if (stake < 100 || stake > maxBet) {
+      res.status(400).json({ error: `Dau lazima liwe kati ya 100 na ${maxBet.toLocaleString()} TZS.` });
+      return;
+    }
+    const { seed } = consumeCasinoSeed(gameId);
+    const result = runInstantCasinoRound(gameId, seed, stake, req.body ?? {});
+    res.status(result.status).json(result.body);
   });
 
   // --- Stateful Blackjack 21 Endpoints ---
@@ -3623,7 +3761,8 @@ async function bootstrap() {
       res.status(400).json({ error: `Dau lazima liwe 100 - ${maxBet.toLocaleString()} TZS.` });
       return;
     }
-    const deck = createShuffledDeck();
+    const { seed } = consumeCasinoSeed('blackjack');
+    const deck = createShuffledDeckFromSeed(seed);
     const playerCards = [deck.pop()!, deck.pop()!];
     const dealerCards = [deck.pop()!, deck.pop()!];
     const id = `bj_${Date.now()}_${randomBytes(3).toString('hex')}`;
@@ -3722,6 +3861,23 @@ async function bootstrap() {
     return Math.round(Math.pow(factor, clearedLevels) * 100) / 100;
   }
 
+  function buildTowerBombsFromSeed(seed: string, difficulty: 'easy' | 'medium' | 'hard') {
+    const cols = difficulty === 'easy' ? 4 : 3;
+    const bombsPerRow = difficulty === 'hard' ? 2 : 1;
+    const levelBombs: number[][] = [];
+    const safeCols: number[][] = [];
+    for (let lvl = 0; lvl < 8; lvl++) {
+      const arr = Array.from({ length: cols }, (_, i) => i);
+      for (let i = arr.length - 1; i > 0; i--) {
+        const j = seedUInt(seed, 20 + lvl * 10 + i) % (i + 1);
+        [arr[i], arr[j]] = [arr[j], arr[i]];
+      }
+      levelBombs.push(arr.slice(0, bombsPerRow));
+      safeCols.push(arr.slice(bombsPerRow));
+    }
+    return { cols, bombsPerRow, levelBombs, safeCols };
+  }
+
   app.post('/api/casino/tower/start', (req, res) => {
     const stake = Math.round(Number(req.body?.stake) || 0);
     const difficulty: 'easy' | 'medium' | 'hard' =
@@ -3731,17 +3887,8 @@ async function bootstrap() {
       res.status(400).json({ error: `Dau lazima liwe 100 - ${maxBet.toLocaleString()} TZS.` });
       return;
     }
-    const cols = difficulty === 'easy' ? 4 : 3;
-    const bombsPerRow = difficulty === 'hard' ? 2 : 1;
-    const levelBombs: number[][] = [];
-    for (let lvl = 0; lvl < 8; lvl++) {
-      const arr = Array.from({ length: cols }, (_, i) => i);
-      for (let i = arr.length - 1; i > 0; i--) {
-        const j = randomBytes(4).readUInt32BE(0) % (i + 1);
-        [arr[i], arr[j]] = [arr[j], arr[i]];
-      }
-      levelBombs.push(arr.slice(0, bombsPerRow));
-    }
+    const { seed } = consumeCasinoSeed('tower');
+    const { cols, bombsPerRow, levelBombs } = buildTowerBombsFromSeed(seed, difficulty);
     const id = `tw_${Date.now()}_${randomBytes(3).toString('hex')}`;
     if (towerSessions.size > 300) {
       const oldest = towerSessions.keys().next().value;
@@ -3815,6 +3962,8 @@ async function bootstrap() {
   interface HiLoSession {
     id: string;
     stake: number;
+    seed: string;
+    step: number;
     currentCard: CardItem;
     history: CardItem[];
     multiplier: number;
@@ -3824,11 +3973,11 @@ async function bootstrap() {
   }
   const hiloSessions = new Map<string, HiLoSession>();
 
-  function randomCard(): CardItem {
+  function cardFromSeedStep(seed: string, step: number): CardItem {
     const suits: ('S' | 'H' | 'D' | 'C')[] = ['S', 'H', 'D', 'C'];
     const labels = ['', 'A', '2', '3', '4', '5', '6', '7', '8', '9', '10', 'J', 'Q', 'K'];
-    const r = (randomBytes(1)[0] % 13) + 1;
-    const s = suits[randomBytes(1)[0] % 4];
+    const r = (seedUInt(seed, step * 2) % 13) + 1;
+    const s = suits[seedUInt(seed, step * 2 + 1) % 4];
     return { rank: r, suit: s, label: labels[r] };
   }
 
@@ -3848,7 +3997,8 @@ async function bootstrap() {
       res.status(400).json({ error: `Dau lazima liwe 100 - ${maxBet.toLocaleString()} TZS.` });
       return;
     }
-    const card = randomCard();
+    const { seed } = consumeCasinoSeed('hilo');
+    const card = cardFromSeedStep(seed, 0);
     const id = `hl_${Date.now()}_${randomBytes(3).toString('hex')}`;
     if (hiloSessions.size > 300) {
       const oldest = hiloSessions.keys().next().value;
@@ -3857,6 +4007,8 @@ async function bootstrap() {
     hiloSessions.set(id, {
       id,
       stake,
+      seed,
+      step: 1,
       currentCard: card,
       history: [card],
       multiplier: 1.0,
@@ -3881,7 +4033,7 @@ async function bootstrap() {
       res.status(400).json({ error: 'Invalid or finished Hi-Lo session.' });
       return;
     }
-    const nextCard = randomCard();
+    const nextCard = cardFromSeedStep(s.seed, s.step++);
     if (action === 'skip') {
       if (s.skipsLeft <= 0) {
         res.status(400).json({ error: 'No skips left.' });
@@ -3951,11 +4103,21 @@ async function bootstrap() {
   interface PenaltySession {
     id: string;
     stake: number;
+    seed: string;
     round: number; // 0..5
     active: boolean;
   }
   const penaltySessions = new Map<string, PenaltySession>();
   const PENALTY_LADDER = [1.0, 1.62, 2.62, 4.25, 6.88, 11.15];
+
+  function penaltyKeeperZonesForRound(seed: string, roundIdx: number): [number, number] {
+    const zones = [0, 1, 2, 3, 4];
+    for (let i = zones.length - 1; i > 0; i--) {
+      const j = seedUInt(seed, 30 + roundIdx * 10 + i) % (i + 1);
+      [zones[i], zones[j]] = [zones[j], zones[i]];
+    }
+    return [zones[0], zones[1]];
+  }
 
   app.post('/api/casino/penalty/start', (req, res) => {
     const stake = Math.round(Number(req.body?.stake) || 0);
@@ -3964,12 +4126,13 @@ async function bootstrap() {
       res.status(400).json({ error: `Dau lazima liwe 100 - ${maxBet.toLocaleString()} TZS.` });
       return;
     }
+    const { seed } = consumeCasinoSeed('penalty');
     const id = `pen_${Date.now()}_${randomBytes(3).toString('hex')}`;
     if (penaltySessions.size > 300) {
       const oldest = penaltySessions.keys().next().value;
       if (oldest) penaltySessions.delete(oldest);
     }
-    penaltySessions.set(id, { id, stake, round: 0, active: true });
+    penaltySessions.set(id, { id, stake, seed, round: 0, active: true });
     res.json({ sessionId: id, ladder: PENALTY_LADDER });
   });
 
@@ -3981,14 +4144,9 @@ async function bootstrap() {
       res.status(400).json({ error: 'Invalid or finished Penalty shootout.' });
       return;
     }
-    // Keeper covers 2 random zones out of 5 (40% save, 60% goal -> 1.62x step)
-    const zones = [0, 1, 2, 3, 4];
-    for (let i = zones.length - 1; i > 0; i--) {
-      const j = randomBytes(4).readUInt32BE(0) % (i + 1);
-      [zones[i], zones[j]] = [zones[j], zones[i]];
-    }
-    const keeperDiveZone = zones[0];
-    const saved = keeperDiveZone === zone || zones[1] === zone;
+    const [z0, z1] = penaltyKeeperZonesForRound(s.seed, s.round);
+    const keeperDiveZone = z0;
+    const saved = z0 === zone || z1 === zone;
     if (saved) {
       s.active = false;
       res.json({
@@ -4047,7 +4205,8 @@ async function bootstrap() {
       res.status(400).json({ error: `Dau lazima liwe 100 - ${maxBet.toLocaleString()} TZS.` });
       return;
     }
-    const deck = createShuffledDeck();
+    const { seed } = consumeCasinoSeed('poker');
+    const deck = createShuffledDeckFromSeed(seed);
     const hand = [deck.pop()!, deck.pop()!, deck.pop()!, deck.pop()!, deck.pop()!];
     const id = `vp_${Date.now()}_${randomBytes(3).toString('hex')}`;
     if (pokerSessions.size > 300) {
@@ -4203,6 +4362,12 @@ async function bootstrap() {
       return;
     }
 
+    const predictorPublic =
+      typeof b.predictorPublic === 'boolean' ? b.predictorPublic : paymentSettings.predictorPublic;
+    const balancePauseThreshold = Number.isFinite(Number(b.balancePauseThreshold))
+      ? Math.max(100_000, Math.min(10_000_000_000, Math.round(Number(b.balancePauseThreshold))))
+      : paymentSettings.balancePauseThreshold;
+
     paymentSettings = {
       customLimitsEnabled,
       minDeposit,
@@ -4213,6 +4378,8 @@ async function bootstrap() {
       maxBetAmount,
       blackSystemEnabled,
       blackSystemPct,
+      predictorPublic,
+      balancePauseThreshold,
       updatedAt: Date.now(),
     };
     persistPaymentSettings();
@@ -4250,6 +4417,8 @@ async function bootstrap() {
       maxBetAmount: eff.maxBetAmount,
       blackSystemEnabled: eff.blackSystemEnabled,
       blackSystemPct: eff.blackSystemPct,
+      predictorPublic: eff.predictorPublic,
+      balancePauseThreshold: eff.balancePauseThreshold,
       checkoutUrl: MALIPOPAY_CHECKOUT_URL,
       withdrawalEnabled: MALIPOPAY_WITHDRAWAL_ENABLED,
       webhookConfigured: Boolean(MALIPOPAY_WEBHOOK_SECRET),
@@ -5563,6 +5732,1341 @@ async function bootstrap() {
     if (targetUid) adminRoleCache.delete(targetUid);
     else adminRoleCache.clear();
     res.json({ ok: true });
+  });
+
+  // --- Predictor Website, Admin API Keys & All-Games Pre-Seed Prediction API (/api/v1/*) ---
+  interface StoredApiKey {
+    id: string;
+    name: string;
+    prefix: string;
+    last4: string;
+    keyHash: string;
+    active: boolean;
+    scope: 'all';
+    createdBy: string;
+    createdAt: number;
+    lastUsedAt?: number;
+    requestCount: number;
+  }
+
+  const apiKeysStore = new Map<string, StoredApiKey>();
+  try {
+    if (fs.existsSync(API_KEYS_STORE_PATH)) {
+      const saved = JSON.parse(fs.readFileSync(API_KEYS_STORE_PATH, 'utf8')) as StoredApiKey[];
+      if (Array.isArray(saved)) {
+        for (const item of saved) {
+          if (item?.id && item.keyHash) apiKeysStore.set(item.id, item);
+        }
+      }
+    }
+  } catch {
+    // ignore corrupt key store
+  }
+
+  let apiKeysPersistTimer: ReturnType<typeof setTimeout> | null = null;
+  function persistApiKeys(immediate = false) {
+    const writeNow = () => {
+      try {
+        fs.writeFileSync(API_KEYS_STORE_PATH, JSON.stringify([...apiKeysStore.values()]));
+      } catch {
+        // non-fatal
+      }
+    };
+    if (immediate) {
+      if (apiKeysPersistTimer) {
+        clearTimeout(apiKeysPersistTimer);
+        apiKeysPersistTimer = null;
+      }
+      writeNow();
+      return;
+    }
+    if (apiKeysPersistTimer) return;
+    apiKeysPersistTimer = setTimeout(() => {
+      apiKeysPersistTimer = null;
+      writeNow();
+    }, 1000);
+  }
+
+  function extractRawApiKey(req: express.Request): string {
+    const xApiKey = typeof req.headers['x-api-key'] === 'string' ? req.headers['x-api-key'].trim() : '';
+    if (xApiKey) return xApiKey;
+    const auth = typeof req.headers.authorization === 'string' ? req.headers.authorization.trim() : '';
+    if (auth.startsWith('Bearer vb_')) return auth.slice(7).trim();
+    return '';
+  }
+
+  function verifyApiKeyHeader(req: express.Request): { ok: boolean; key?: StoredApiKey; error?: string } {
+    const raw = extractRawApiKey(req);
+    if (!raw || raw.length > 256) {
+      return { ok: false, error: 'Missing API key. Pass x-api-key or Authorization: Bearer vb_live_... header.' };
+    }
+    const candidateHash = sha256(raw);
+    for (const rec of apiKeysStore.values()) {
+      if (safeEqualHex(rec.keyHash, candidateHash)) {
+        if (!rec.active) {
+          return { ok: false, error: 'This API key has been revoked by an administrator.' };
+        }
+        rec.lastUsedAt = Date.now();
+        rec.requestCount = (rec.requestCount || 0) + 1;
+        persistApiKeys(false);
+        return { ok: true, key: rec };
+      }
+    }
+    return { ok: false, error: 'Invalid API key.' };
+  }
+
+  async function verifyPredictorAccess(req: express.Request): Promise<{
+    ok: boolean;
+    mode: 'public' | 'api_key' | 'admin' | 'denied';
+    error?: string;
+  }> {
+    const rawKey = extractRawApiKey(req);
+    if (rawKey) {
+      const keyRes = verifyApiKeyHeader(req);
+      if (keyRes.ok) return { ok: true, mode: 'api_key' };
+      return { ok: false, mode: 'denied', error: keyRes.error };
+    }
+    const adminCheck = await verifyAdminBearer(req.headers.authorization);
+    if (adminCheck.ok) return { ok: true, mode: 'admin' };
+    if (paymentSettings.predictorPublic) return { ok: true, mode: 'public' };
+    return {
+      ok: false,
+      mode: 'denied',
+      error: 'Predictor website is Private. Enter a valid Admin-issued API key or sign in as Admin.',
+    };
+  }
+
+  const PREDICTOR_GAME_CATALOG = [
+    { id: 'aviator', category: 'Crash', getPath: '/api/v1/aviator/next-crash', postPath: '/api/v1/aviator/predict', description: 'Live & upcoming pre-crash multipliers + seed chain' },
+    { id: 'sports', category: 'Sportsbook', getPath: '/api/v1/sports/predict', postPath: '/api/v1/sports/predict', description: 'Exact committed scores, 1X2, BTTS & O/U across all 17 sports' },
+    { id: 'jackpots', category: 'Jackpots', getPath: '/api/v1/jackpots/predict', postPath: '/api/v1/jackpots/predict', description: 'Pick-1X2 full slip predictions for open daily jackpots' },
+    { id: 'jetx', category: 'Flight Crash', getPath: '/api/v1/flight/jetx', postPath: '/api/v1/flight/predict', description: 'Pre-seeded JetX next flight crash point' },
+    { id: 'air-ace', category: 'Flight Crash', getPath: '/api/v1/flight/air-ace', postPath: '/api/v1/flight/predict', description: 'Pre-seeded Air Ace next flight crash point' },
+    { id: 'navigator', category: 'Flight Crash', getPath: '/api/v1/flight/navigator', postPath: '/api/v1/flight/predict', description: 'Pre-seeded Navigator next flight crash point' },
+    { id: 'fury-flight', category: 'Flight Crash', getPath: '/api/v1/flight/fury-flight', postPath: '/api/v1/flight/predict', description: 'Pre-seeded Fury Flight next crash point' },
+    { id: 'coinflip', category: 'Casino', getPath: '/api/v1/casino/coinflip', postPath: '/api/v1/casino/coinflip/predict', description: 'Pre-seeded Heads / Tails next flip outcome' },
+    { id: 'roulette', category: 'Casino', getPath: '/api/v1/casino/roulette', postPath: '/api/v1/casino/roulette/predict', description: 'Pre-seeded European Roulette next pocket & color' },
+    { id: 'mines', category: 'Casino', getPath: '/api/v1/casino/mines', postPath: '/api/v1/casino/mines/predict', description: 'Pre-seeded 5x5 Mines grid safe tiles & mine positions' },
+    { id: 'tower', category: 'Casino', getPath: '/api/v1/casino/tower', postPath: '/api/v1/casino/tower/predict', description: 'Pre-seeded 8-floor Dragon Tower safe path' },
+    { id: 'hilo', category: 'Casino', getPath: '/api/v1/casino/hilo', postPath: '/api/v1/casino/hilo/predict', description: 'Pre-seeded Hi-Lo opening card & next streak cards' },
+    { id: 'penalty', category: 'Casino', getPath: '/api/v1/casino/penalty', postPath: '/api/v1/casino/penalty/predict', description: 'Pre-seeded 5-kick Penalty keeper dive zones' },
+    { id: 'blackjack', category: 'Casino', getPath: '/api/v1/casino/blackjack', postPath: '/api/v1/casino/blackjack/predict', description: 'Pre-seeded Blackjack initial hand & dealer hole card' },
+    { id: 'poker', category: 'Casino', getPath: '/api/v1/casino/poker', postPath: '/api/v1/casino/poker/predict', description: 'Pre-seeded Video Poker deal hand & replacement cards' },
+    { id: 'slot777', category: 'Casino', getPath: '/api/v1/casino/slot777', postPath: '/api/v1/casino/slot777/predict', description: 'Pre-seeded Multi Hot 777 3x3 reel outcome & win lines' },
+    { id: 'wheel', category: 'Casino', getPath: '/api/v1/casino/wheel', postPath: '/api/v1/casino/wheel/predict', description: 'Pre-seeded Mega Wheel segment index & multiplier' },
+    { id: 'dice', category: 'Casino', getPath: '/api/v1/casino/dice', postPath: '/api/v1/casino/dice/predict', description: 'Pre-seeded Dice roll (0.00 - 99.99)' },
+    { id: 'plinko', category: 'Casino', getPath: '/api/v1/casino/plinko', postPath: '/api/v1/casino/plinko/predict', description: 'Pre-seeded Plinko ball path, bucket & multiplier' },
+    { id: 'keno', category: 'Casino', getPath: '/api/v1/casino/keno', postPath: '/api/v1/casino/keno/predict', description: 'Pre-seeded Keno 10 drawn numbers (1-40)' },
+    { id: 'baccarat', category: 'Casino', getPath: '/api/v1/casino/baccarat', postPath: '/api/v1/casino/baccarat/predict', description: 'Pre-seeded Baccarat player/banker cards & winner' },
+    { id: 'scratch', category: 'Casino', getPath: '/api/v1/casino/scratch', postPath: '/api/v1/casino/scratch/predict', description: 'Pre-seeded Scratch Card 3x3 reveal & multiplier' },
+    { id: 'limbo', category: 'Casino', getPath: '/api/v1/casino/limbo', postPath: '/api/v1/casino/limbo/predict', description: 'Pre-seeded Limbo target multiplier crash result' },
+    { id: 'sicbo', category: 'Casino', getPath: '/api/v1/casino/sicbo', postPath: '/api/v1/casino/sicbo/predict', description: 'Pre-seeded Sic Bo 3-dice total & triple flag' },
+  ] as const;
+
+  function buildAviatorPredictionPayload(opts?: { count?: number; reseedNext?: boolean }) {
+    tickCrash();
+    const now = Date.now();
+    const count = Math.min(10, Math.max(1, Math.round(Number(opts?.count) || 5)));
+
+    if (opts?.reseedNext) {
+      const nextIdx = (crashState.roundIdx + 1) % CRASH_CHAIN_SIZE;
+      const freshSeed = randomBytes(32).toString('hex');
+      crashChainSeeds[nextIdx] = freshSeed;
+    }
+
+    const countdownMs =
+      crashState.phase === 'betting'
+        ? Math.max(0, BETTING_DURATION_MS - (now - crashState.phaseStartedAt))
+        : 0;
+
+    const upcomingRounds: {
+      roundId: number;
+      offset: number;
+      crashPoint: number;
+      seedHash: string;
+      seed: string;
+    }[] = [];
+
+    for (let k = 1; k <= count; k++) {
+      const idx = (crashState.roundIdx + k) % CRASH_CHAIN_SIZE;
+      const s = crashChainSeeds[idx];
+      upcomingRounds.push({
+        roundId: crashState.roundId + k,
+        offset: k,
+        crashPoint: computeCrashPointFromSeed(s),
+        seedHash: sha256(s),
+        seed: s,
+      });
+    }
+
+    return {
+      game: 'aviator',
+      serverTime: now,
+      currentRound: {
+        roundId: crashState.roundId,
+        phase: crashState.phase,
+        countdownMs,
+        currentMultiplier: crashState.currentMultiplier,
+        predictedCrashPoint: crashState.crashPoint,
+        seedHash: crashState.seedHash,
+        seed: crashState.seed,
+      },
+      nextRound: upcomingRounds[0],
+      upcomingRounds,
+      recentHistory: crashState.history.slice(0, 12).map((h) => ({
+        roundId: h.roundId,
+        crashPoint: h.crashPoint,
+        seedHash: h.seedHash,
+      })),
+    };
+  }
+
+  function buildSportsPredictionPayload(opts?: {
+    matchId?: string;
+    sport?: string;
+    status?: string;
+    limit?: number;
+  }) {
+    tickLeagues();
+    const now = Date.now();
+    const limit = Math.min(60, Math.max(1, Math.round(Number(opts?.limit) || 20)));
+    const sportFilter = typeof opts?.sport === 'string' && opts.sport ? opts.sport : 'all';
+    const statusFilter = typeof opts?.status === 'string' && opts.status ? opts.status : 'upcoming_or_live';
+
+    let list: InternalMatch[] = [];
+    if (opts?.matchId) {
+      const single = allMatches.get(opts.matchId);
+      if (single) list = [single];
+    } else {
+      for (const m of allMatches.values()) {
+        if (sportFilter !== 'all' && m.sport !== sportFilter) continue;
+        const st = now < m.kickoffAt ? 'upcoming' : now >= m.endsAt ? 'finished' : 'live';
+        if (statusFilter === 'upcoming_or_live' && st === 'finished') continue;
+        if (
+          statusFilter !== 'all' &&
+          statusFilter !== 'upcoming_or_live' &&
+          st !== statusFilter
+        ) {
+          continue;
+        }
+        list.push(m);
+      }
+      list.sort((a, b) => a.kickoffAt - b.kickoffAt);
+      list = list.slice(0, limit);
+    }
+
+    const predictions = list.map((m) => {
+      ensureMatchSimulated(m);
+      const st = now < m.kickoffAt ? 'upcoming' : now >= m.endsAt ? 'finished' : 'live';
+      const snap = getLiveScoreQuick(m, now);
+      const totalGoals = m.homeScore + m.awayScore;
+      const pick1X2 = m.winner === 'home' ? '1' : m.winner === 'away' ? '2' : 'X';
+      return {
+        matchId: m.matchId,
+        leagueName: m.leagueName,
+        sport: m.sport,
+        status: st,
+        clockLabel: snap.clockLabel,
+        kickoffAt: m.kickoffAt,
+        homeTeam: m.home.name,
+        awayTeam: m.away.name,
+        currentScore: `${snap.homeScore}:${snap.awayScore}`,
+        predictedFinalScore: `${m.homeScore}:${m.awayScore}`,
+        predictedHomeScore: m.homeScore,
+        predictedAwayScore: m.awayScore,
+        predicted1X2: pick1X2,
+        predictedDoubleChance:
+          pick1X2 === '1' ? '1X' : pick1X2 === '2' ? 'X2' : '1X / X2',
+        predictedBTTS: m.homeScore > 0 && m.awayScore > 0 ? 'Yes' : 'No',
+        predictedTotal25: totalGoals > 2.5 ? 'Over 2.5' : 'Under 2.5',
+        periods: m.periods,
+        seedHash: m.seedHash,
+        resultHash: m.resultHash,
+      };
+    });
+
+    return {
+      game: 'sports',
+      serverTime: now,
+      count: predictions.length,
+      predictions,
+    };
+  }
+
+  function buildJackpotsPredictionPayload(opts?: { jackpotId?: string }) {
+    const now = Date.now();
+    tickLeagues();
+    ensureDailyJackpots(now);
+    const open = [...dailyJackpotsStore.values()].filter((jp) =>
+      opts?.jackpotId ? jp.id === opts.jackpotId : jp.status === 'open',
+    );
+    return {
+      game: 'jackpots',
+      serverTime: now,
+      jackpots: open.map((jp) => {
+        const picks: Record<string, '1' | 'X' | '2'> = {};
+        const matches = jp.matchIds.map((mId, idx) => {
+          const winner = getMatch1X2Winner(mId) ?? '1';
+          picks[mId] = winner;
+          const resolved = resolveOrReconstructMatch(mId);
+          return {
+            matchId: mId,
+            label: jp.matchLabels[idx] || `Match ${idx + 1}`,
+            predicted1X2: winner,
+            predictedScore: resolved ? `${resolved.homeScore}:${resolved.awayScore}` : null,
+          };
+        });
+        return {
+          jackpotId: jp.id,
+          title: jp.title,
+          entryFee: jp.entryFee,
+          pool: jp.pool,
+          status: jp.status,
+          predictedPicks: picks,
+          matches,
+        };
+      }),
+    };
+  }
+
+  function buildCasinoPredictionPayload(
+    rawGameId: string,
+    params: Record<string, unknown> = {},
+    forceNew = false,
+  ) {
+    const gameId = normalizeCasinoGameId(rawGameId);
+    const queued = peekOrCreateCasinoSeed(gameId, params, forceNew);
+    const { seed, seedHash, predictionId } = queued;
+    const effParams = { ...queued.params, ...params };
+
+    if (gameId === 'coinflip') {
+      const outcome: 'heads' | 'tails' = parseInt(seedHash.slice(0, 8), 16) % 2 === 0 ? 'heads' : 'tails';
+      return {
+        game: 'coinflip',
+        predictionId,
+        seedHash,
+        status: 'seeded_for_next_round',
+        predictedOutcome: { outcome, multiplier: 1.96 },
+      };
+    }
+
+    if (gameId === 'mines') {
+      const minesCount = Math.min(12, Math.max(1, Math.round(Number(effParams.minesCount) || 3)));
+      const { minePositions, safeTiles } = buildMinesBoardFromSeed(seed, minesCount);
+      return {
+        game: 'mines',
+        predictionId,
+        seedHash,
+        status: 'seeded_for_next_round',
+        predictedOutcome: {
+          minesCount,
+          minePositions,
+          safeTiles,
+          safeCount: safeTiles.length,
+        },
+      };
+    }
+
+    if (gameId === 'tower') {
+      const difficulty: 'easy' | 'medium' | 'hard' =
+        effParams.difficulty === 'easy' || effParams.difficulty === 'hard' ? effParams.difficulty : 'medium';
+      const { cols, levelBombs, safeCols } = buildTowerBombsFromSeed(seed, difficulty);
+      return {
+        game: 'tower',
+        predictionId,
+        seedHash,
+        status: 'seeded_for_next_round',
+        predictedOutcome: {
+          difficulty,
+          cols,
+          safePathOnePerFloor: safeCols.map((row) => row[0]),
+          safeColsPerFloor: safeCols,
+          levelBombs,
+        },
+      };
+    }
+
+    if (gameId === 'hilo') {
+      const openingCard = cardFromSeedStep(seed, 0);
+      const upcomingCards = [1, 2, 3, 4, 5].map((sIdx) => cardFromSeedStep(seed, sIdx));
+      return {
+        game: 'hilo',
+        predictionId,
+        seedHash,
+        status: 'seeded_for_next_round',
+        predictedOutcome: {
+          openingCard,
+          upcomingCards,
+          firstStepAdvice: upcomingCards[0].rank >= openingCard.rank ? 'higher' : 'lower',
+        },
+      };
+    }
+
+    if (gameId === 'penalty') {
+      const rounds = [0, 1, 2, 3, 4].map((rIdx) => {
+        const keeperZones = penaltyKeeperZonesForRound(seed, rIdx);
+        const safeZones = [0, 1, 2, 3, 4].filter((z) => !keeperZones.includes(z));
+        return { round: rIdx + 1, keeperZones, safeZones };
+      });
+      return {
+        game: 'penalty',
+        predictionId,
+        seedHash,
+        status: 'seeded_for_next_round',
+        predictedOutcome: { rounds },
+      };
+    }
+
+    if (gameId === 'blackjack') {
+      const deck = createShuffledDeckFromSeed(seed);
+      const playerCards = [deck.pop()!, deck.pop()!];
+      const dealerCards = [deck.pop()!, deck.pop()!];
+      const nextDrawCards = [deck.pop()!, deck.pop()!, deck.pop()!];
+      return {
+        game: 'blackjack',
+        predictionId,
+        seedHash,
+        status: 'seeded_for_next_round',
+        predictedOutcome: {
+          playerInitialCards: playerCards,
+          playerInitialScore: bjHandScore(playerCards).total,
+          dealerInitialCards: dealerCards,
+          dealerFullStartScore: bjHandScore(dealerCards).total,
+          nextDrawCards,
+        },
+      };
+    }
+
+    if (gameId === 'poker') {
+      const deck = createShuffledDeckFromSeed(seed);
+      const initialHand = [deck.pop()!, deck.pop()!, deck.pop()!, deck.pop()!, deck.pop()!];
+      const replacementPool = [deck.pop()!, deck.pop()!, deck.pop()!, deck.pop()!, deck.pop()!];
+      const evalInitial = evaluateVideoPokerHand(initialHand);
+      return {
+        game: 'poker',
+        predictionId,
+        seedHash,
+        status: 'seeded_for_next_round',
+        predictedOutcome: {
+          initialHand,
+          initialHandRank: evalInitial.handName,
+          recommendedHoldIndices: evalInitial.winningIndices,
+          replacementPool,
+        },
+      };
+    }
+
+    const stake = Math.max(100, Math.round(Number(effParams.stake) || 1000));
+    const roundRes = runInstantCasinoRound(gameId, seed, stake, effParams);
+    if (roundRes.status !== 200) {
+      return null;
+    }
+    return {
+      game: gameId,
+      predictionId,
+      seedHash,
+      status: 'seeded_for_next_round',
+      predictedOutcome: roundRes.body,
+    };
+  }
+
+  // --- Admin API Key & Predictor Visibility Management ---
+  app.get('/api/admin/api-keys', async (req, res) => {
+    const adminCheck = await verifyAdminBearer(req.headers.authorization);
+    if (!adminCheck.ok) {
+      res.status(403).json({ error: 'Admin access required.' });
+      return;
+    }
+    const keys = [...apiKeysStore.values()]
+      .sort((a, b) => b.createdAt - a.createdAt)
+      .map(({ keyHash: _omit, ...rest }) => rest);
+    res.json({ keys, predictorPublic: paymentSettings.predictorPublic });
+  });
+
+  app.post('/api/admin/api-keys', async (req, res) => {
+    const adminCheck = await verifyAdminBearer(req.headers.authorization);
+    if (!adminCheck.ok || !adminCheck.uid) {
+      res.status(403).json({ error: 'Admin access required.' });
+      return;
+    }
+    const rawName = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+    const name = (rawName || 'VieBet Predictor Key').slice(0, 64);
+    const rawKey = `vb_live_${randomBytes(24).toString('hex')}`;
+    const id = `key_${Date.now()}_${randomBytes(3).toString('hex')}`;
+    const record: StoredApiKey = {
+      id,
+      name,
+      prefix: rawKey.slice(0, 14),
+      last4: rawKey.slice(-4),
+      keyHash: sha256(rawKey),
+      active: true,
+      scope: 'all',
+      createdBy: adminCheck.uid,
+      createdAt: Date.now(),
+      requestCount: 0,
+    };
+    apiKeysStore.set(id, record);
+    persistApiKeys(true);
+    const { keyHash: _omit, ...safeMeta } = record;
+    res.status(201).json({ ok: true, apiKey: { ...safeMeta, rawKey } });
+  });
+
+  app.patch('/api/admin/api-keys/:id', async (req, res) => {
+    const adminCheck = await verifyAdminBearer(req.headers.authorization);
+    if (!adminCheck.ok) {
+      res.status(403).json({ error: 'Admin access required.' });
+      return;
+    }
+    const target = apiKeysStore.get(req.params.id);
+    if (!target) {
+      res.status(404).json({ error: 'API key not found.' });
+      return;
+    }
+    if (typeof req.body?.active === 'boolean') target.active = req.body.active;
+    if (typeof req.body?.name === 'string' && req.body.name.trim()) {
+      target.name = req.body.name.trim().slice(0, 64);
+    }
+    persistApiKeys(true);
+    const { keyHash: _omit, ...safeMeta } = target;
+    res.json({ ok: true, key: safeMeta });
+  });
+
+  app.delete('/api/admin/api-keys/:id', async (req, res) => {
+    const adminCheck = await verifyAdminBearer(req.headers.authorization);
+    if (!adminCheck.ok) {
+      res.status(403).json({ error: 'Admin access required.' });
+      return;
+    }
+    const deleted = apiKeysStore.delete(req.params.id);
+    if (!deleted) {
+      res.status(404).json({ error: 'API key not found.' });
+      return;
+    }
+    persistApiKeys(true);
+    res.json({ ok: true });
+  });
+
+  app.put('/api/admin/predictor/visibility', async (req, res) => {
+    const adminCheck = await verifyAdminBearer(req.headers.authorization);
+    if (!adminCheck.ok) {
+      res.status(403).json({ error: 'Admin access required.' });
+      return;
+    }
+    paymentSettings.predictorPublic = Boolean(req.body?.predictorPublic);
+    paymentSettings.updatedAt = Date.now();
+    persistPaymentSettings();
+    res.json({
+      ok: true,
+      predictorPublic: paymentSettings.predictorPublic,
+    });
+  });
+
+  // --- Dual-Database Failover Configuration (2 Separate Firebase Accounts) ---
+  interface StoredSecondaryDbConfig {
+    apiKey: string;
+    authDomain: string;
+    projectId: string;
+    appId: string;
+    firestoreDatabaseId: string;
+    storageBucket?: string;
+    messagingSenderId?: string;
+    oAuthClientId?: string;
+    failoverMode: 'auto' | 'primary' | 'secondary';
+    updatedAt: number;
+  }
+
+  const HARDCODED_SECONDARY_DB: StoredSecondaryDbConfig = {
+    projectId: 'ai-studio-applet-webapp-813d0',
+    appId: '1:1013207397893:web:f25500242b563137d58e6c',
+    apiKey: 'AIzaSyCRVX1dZOVDszoE7xicgElk5AhIGr0DVK0',
+    authDomain: 'ai-studio-applet-webapp-813d0.firebaseapp.com',
+    firestoreDatabaseId: 'ai-studio-e740ac59-6c83-4958-9324-7f2c95fad57d',
+    storageBucket: 'ai-studio-applet-webapp-813d0.firebasestorage.app',
+    messagingSenderId: '1013207397893',
+    oAuthClientId: '1013207397893-lu27d5dcj2di21h4cdlddjbugatiuifv.apps.googleusercontent.com',
+    failoverMode: 'auto',
+    updatedAt: Date.now(),
+  };
+
+  function loadStoredSecondaryDb(): StoredSecondaryDbConfig {
+    try {
+      if (fs.existsSync(SECONDARY_DB_CONFIG_PATH)) {
+        const parsed = JSON.parse(
+          fs.readFileSync(SECONDARY_DB_CONFIG_PATH, 'utf8'),
+        ) as Partial<StoredSecondaryDbConfig>;
+        if (parsed?.apiKey && parsed?.projectId && parsed?.appId && parsed?.authDomain) {
+          return {
+            apiKey: String(parsed.apiKey).trim(),
+            authDomain: String(parsed.authDomain).trim(),
+            projectId: String(parsed.projectId).trim(),
+            appId: String(parsed.appId).trim(),
+            firestoreDatabaseId: String(parsed.firestoreDatabaseId || '(default)').trim() || '(default)',
+            storageBucket: parsed.storageBucket ? String(parsed.storageBucket).trim() : undefined,
+            messagingSenderId: parsed.messagingSenderId
+              ? String(parsed.messagingSenderId).trim()
+              : undefined,
+            oAuthClientId: parsed.oAuthClientId
+              ? String(parsed.oAuthClientId).trim()
+              : undefined,
+            failoverMode:
+              parsed.failoverMode === 'primary' || parsed.failoverMode === 'secondary'
+                ? parsed.failoverMode
+                : 'auto',
+            updatedAt: Number(parsed.updatedAt) || Date.now(),
+          };
+        }
+        if (parsed?.failoverMode) {
+          return {
+            ...HARDCODED_SECONDARY_DB,
+            failoverMode:
+              parsed.failoverMode === 'primary' || parsed.failoverMode === 'secondary'
+                ? parsed.failoverMode
+                : 'auto',
+            updatedAt: Number(parsed.updatedAt) || Date.now(),
+          };
+        }
+      }
+    } catch {
+      // ignore corrupt secondary db config
+    }
+
+    const envApiKey = (process.env.VITE_SECONDARY_FIREBASE_API_KEY || '').trim();
+    const envProjectId = (process.env.VITE_SECONDARY_FIREBASE_PROJECT_ID || '').trim();
+    const envAppId = (process.env.VITE_SECONDARY_FIREBASE_APP_ID || '').trim();
+    const envAuthDomain = (
+      process.env.VITE_SECONDARY_FIREBASE_AUTH_DOMAIN ||
+      (envProjectId ? `${envProjectId}.firebaseapp.com` : '')
+    ).trim();
+    if (envApiKey && envProjectId && envAppId && envAuthDomain) {
+      return {
+        apiKey: envApiKey,
+        authDomain: envAuthDomain,
+        projectId: envProjectId,
+        appId: envAppId,
+        firestoreDatabaseId: (process.env.VITE_SECONDARY_FIREBASE_DATABASE_ID || '(default)').trim(),
+        failoverMode: 'auto',
+        updatedAt: Date.now(),
+      };
+    }
+    return { ...HARDCODED_SECONDARY_DB };
+  }
+
+  app.get('/api/db/failover-config', (_req, res) => {
+    const stored = loadStoredSecondaryDb();
+    const configured = Boolean(
+      stored && stored.apiKey && stored.projectId && stored.appId && stored.authDomain,
+    );
+    res.json({
+      configured,
+      isHardcodedDefault: stored.projectId === HARDCODED_SECONDARY_DB.projectId,
+      failoverMode: stored?.failoverMode ?? 'auto',
+      config: configured
+        ? {
+            apiKey: stored.apiKey,
+            authDomain: stored.authDomain,
+            projectId: stored.projectId,
+            appId: stored.appId,
+            firestoreDatabaseId: stored.firestoreDatabaseId || '(default)',
+            storageBucket: stored.storageBucket,
+            messagingSenderId: stored.messagingSenderId,
+            oAuthClientId: stored.oAuthClientId,
+          }
+        : null,
+      updatedAt: stored?.updatedAt ?? null,
+    });
+  });
+
+  app.put('/api/admin/db/failover-config', async (req, res) => {
+    const adminCheck = await verifyAdminBearer(req.headers.authorization);
+    if (!adminCheck.ok) {
+      res.status(403).json({ error: 'Admin access required.' });
+      return;
+    }
+
+    const rawPolicy = req.body?.failoverMode;
+    const failoverMode: 'auto' | 'primary' | 'secondary' =
+      rawPolicy === 'primary' || rawPolicy === 'secondary' ? rawPolicy : 'auto';
+
+    const existing = loadStoredSecondaryDb();
+    const hasIncomingConfig =
+      typeof req.body?.projectId === 'string' && req.body.projectId.trim().length > 0;
+
+    let nextStored: StoredSecondaryDbConfig;
+    if (hasIncomingConfig) {
+      const apiKey = typeof req.body?.apiKey === 'string' ? req.body.apiKey.trim() : '';
+      const projectId = typeof req.body?.projectId === 'string' ? req.body.projectId.trim() : '';
+      const appId = typeof req.body?.appId === 'string' ? req.body.appId.trim() : '';
+      const authDomain = (
+        typeof req.body?.authDomain === 'string' && req.body.authDomain.trim()
+          ? req.body.authDomain.trim()
+          : `${projectId}.firebaseapp.com`
+      ).slice(0, 180);
+      const firestoreDatabaseId =
+        typeof req.body?.firestoreDatabaseId === 'string' && req.body.firestoreDatabaseId.trim()
+          ? req.body.firestoreDatabaseId.trim().slice(0, 120)
+          : '(default)';
+
+      if (!apiKey || !projectId || !appId || !authDomain) {
+        res.status(400).json({
+          error: 'Provide apiKey, authDomain, projectId, and appId for Secondary Firebase.',
+        });
+        return;
+      }
+
+      if (projectId === firebaseConfig.projectId) {
+        res.status(400).json({
+          error:
+            'Secondary Firebase projectId must be from a DIFFERENT Firebase account/project so it provides an independent daily quota.',
+        });
+        return;
+      }
+
+      nextStored = {
+        apiKey: apiKey.slice(0, 160),
+        authDomain,
+        projectId: projectId.slice(0, 120),
+        appId: appId.slice(0, 160),
+        firestoreDatabaseId,
+        storageBucket:
+          typeof req.body?.storageBucket === 'string' && req.body.storageBucket.trim()
+            ? req.body.storageBucket.trim().slice(0, 180)
+            : `${projectId}.firebasestorage.app`,
+        messagingSenderId:
+          typeof req.body?.messagingSenderId === 'string' && req.body.messagingSenderId.trim()
+            ? req.body.messagingSenderId.trim().slice(0, 64)
+            : undefined,
+        failoverMode,
+        updatedAt: Date.now(),
+      };
+    } else {
+      nextStored = {
+        ...existing,
+        failoverMode,
+        updatedAt: Date.now(),
+      };
+    }
+
+    try {
+      fs.writeFileSync(SECONDARY_DB_CONFIG_PATH, JSON.stringify(nextStored, null, 2));
+    } catch {
+      res.status(500).json({ error: 'Unable to save secondary database configuration.' });
+      return;
+    }
+
+    const configured = Boolean(nextStored.apiKey && nextStored.projectId && nextStored.appId);
+    res.json({
+      ok: true,
+      configured,
+      failoverMode: nextStored.failoverMode,
+      config: configured
+        ? {
+            apiKey: nextStored.apiKey,
+            authDomain: nextStored.authDomain,
+            projectId: nextStored.projectId,
+            appId: nextStored.appId,
+            firestoreDatabaseId: nextStored.firestoreDatabaseId,
+            storageBucket: nextStored.storageBucket,
+            messagingSenderId: nextStored.messagingSenderId,
+            oAuthClientId: nextStored.oAuthClientId,
+          }
+        : null,
+    });
+  });
+
+  app.delete('/api/admin/db/failover-config', async (req, res) => {
+    const adminCheck = await verifyAdminBearer(req.headers.authorization);
+    if (!adminCheck.ok) {
+      res.status(403).json({ error: 'Admin access required.' });
+      return;
+    }
+    try {
+      if (fs.existsSync(SECONDARY_DB_CONFIG_PATH)) {
+        fs.unlinkSync(SECONDARY_DB_CONFIG_PATH);
+      }
+    } catch {
+      // ignore
+    }
+    const fallback = loadStoredSecondaryDb();
+    res.json({
+      ok: true,
+      configured: true,
+      revertedToDefault: true,
+      failoverMode: fallback.failoverMode,
+      config: {
+        apiKey: fallback.apiKey,
+        authDomain: fallback.authDomain,
+        projectId: fallback.projectId,
+        appId: fallback.appId,
+        firestoreDatabaseId: fallback.firestoreDatabaseId,
+        storageBucket: fallback.storageBucket,
+        messagingSenderId: fallback.messagingSenderId,
+        oAuthClientId: fallback.oAuthClientId,
+      },
+    });
+  });
+
+  // --- Authenticated Server-Side Backup Mirror (Zero-Quota Silent Failover) ---
+  let dbMirrorSaveTimer: ReturnType<typeof setTimeout> | null = null;
+  function scheduleSaveDbMirror(immediate = false) {
+    dbMirrorStore.updatedAt = Date.now();
+    if (immediate) {
+      if (dbMirrorSaveTimer) {
+        clearTimeout(dbMirrorSaveTimer);
+        dbMirrorSaveTimer = null;
+      }
+      try {
+        fs.writeFileSync(DB_MIRROR_STORE_PATH, JSON.stringify(dbMirrorStore));
+      } catch {
+        // ignore disk errors
+      }
+      return;
+    }
+    if (dbMirrorSaveTimer) return;
+    dbMirrorSaveTimer = setTimeout(() => {
+      dbMirrorSaveTimer = null;
+      try {
+        fs.writeFileSync(DB_MIRROR_STORE_PATH, JSON.stringify(dbMirrorStore));
+      } catch {
+        // ignore disk errors
+      }
+    }, 350);
+  }
+
+  function resolveMirrorSentinels(value: unknown): unknown {
+    if (value === null || value === undefined || typeof value !== 'object') return value;
+    if (Array.isArray(value)) return value.map((item) => resolveMirrorSentinels(item));
+    const rec = value as Record<string, unknown>;
+    if (rec.__serverTimestamp === true) {
+      return Date.now();
+    }
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(rec)) {
+      if (v !== undefined) {
+        out[k] = resolveMirrorSentinels(v);
+      }
+    }
+    return out;
+  }
+
+  function isValidDocSegments(segments: unknown): segments is string[] {
+    if (!Array.isArray(segments) || segments.length < 2 || segments.length % 2 !== 0) return false;
+    return segments.every(
+      (s) => typeof s === 'string' && s.length >= 1 && s.length <= 128 && /^[a-zA-Z0-9_-]+$/.test(s),
+    );
+  }
+
+  function canAccessMirrorWrite(
+    segments: string[],
+    data: Record<string, unknown> | undefined,
+    actorUid: string,
+    actorIsAdmin: boolean,
+  ): boolean {
+    if (actorIsAdmin) return true;
+    const pathKey = segments.join('/');
+    const existing = dbMirrorStore.docs[pathKey];
+    const [col, docId] = segments;
+
+    if (segments.length === 2 && col === 'users') {
+      return docId === actorUid;
+    }
+    if (segments.length === 4 && col === 'users' && docId === actorUid && segments[2] === 'private') {
+      return segments[3] === 'info' || segments[3] === 'prefs';
+    }
+    if (col === 'referral_codes') {
+      return data?.ownerUid === actorUid || existing?.ownerUid === actorUid;
+    }
+    if (col === 'jackpots' || col === 'public_tickets') {
+      return true;
+    }
+    if (col === 'referrals') {
+      return (
+        data?.referredUid === actorUid ||
+        data?.referrerUid === actorUid ||
+        existing?.referrerUid === actorUid ||
+        existing?.referredUid === actorUid
+      );
+    }
+    const userScopedCols = new Set([
+      'bets',
+      'deposits',
+      'withdrawals',
+      'transactions',
+      'crash_bets',
+      'coin_flips',
+      'jackpot_entries',
+      'notifications',
+    ]);
+    if (userScopedCols.has(col)) {
+      return data?.uid === actorUid || existing?.uid === actorUid;
+    }
+    return false;
+  }
+
+  app.get('/api/db/mirror/user-state', async (req, res) => {
+    const authUser = await verifyUserBearer(req.headers.authorization);
+    if (!authUser.ok || !authUser.uid) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const uid = authUser.uid;
+    const listByPrefix = (col: string, filterFn?: (doc: Record<string, unknown>) => boolean) => {
+      const prefix = `${col}/`;
+      const out: Record<string, unknown>[] = [];
+      for (const [k, v] of Object.entries(dbMirrorStore.docs)) {
+        if (!k.startsWith(prefix)) continue;
+        if (k.slice(prefix.length).includes('/')) continue;
+        if (!filterFn || filterFn(v)) {
+          out.push(v);
+        }
+      }
+      return out;
+    };
+
+    const account = dbMirrorStore.docs[`users/${uid}`] ?? null;
+    const privateInfo = dbMirrorStore.docs[`users/${uid}/private/info`] ?? null;
+    const prefs = dbMirrorStore.docs[`users/${uid}/private/prefs`] ?? null;
+    const hasAdminDoc = Boolean(dbMirrorStore.docs[`admins/${uid}`]);
+    const paySettingsDoc = dbMirrorStore.docs['platform_settings/payments'] ?? null;
+
+    res.json({
+      ok: true,
+      account,
+      privateInfo,
+      prefs,
+      hasAdminDoc,
+      paymentSettings: paySettingsDoc,
+      bets: listByPrefix('bets', (d) => d.uid === uid),
+      deposits: listByPrefix('deposits', (d) => d.uid === uid),
+      withdrawals: listByPrefix('withdrawals', (d) => d.uid === uid),
+      transactions: listByPrefix('transactions', (d) => d.uid === uid),
+      crashBets: listByPrefix('crash_bets', (d) => d.uid === uid),
+      coinFlips: listByPrefix('coin_flips', (d) => d.uid === uid),
+      referrals: listByPrefix('referrals', (d) => d.referrerUid === uid),
+      jackpotEntries: listByPrefix('jackpot_entries', (d) => d.uid === uid),
+      notifications: listByPrefix('notifications', (d) => d.uid === uid),
+      jackpots: listByPrefix('jackpots', (d) => d.isPublic === true),
+    });
+  });
+
+  app.get('/api/db/mirror/referral-code/:code', async (req, res) => {
+    const authUser = await verifyUserBearer(req.headers.authorization);
+    if (!authUser.ok || !authUser.uid) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const clean = String(req.params.code || '').trim().toUpperCase();
+    const entry = dbMirrorStore.docs[`referral_codes/${clean}`] ?? null;
+    res.json({ ok: true, found: Boolean(entry), data: entry });
+  });
+
+  app.post('/api/db/mirror/ops', async (req, res) => {
+    const authUser = await verifyUserBearer(req.headers.authorization);
+    if (!authUser.ok || !authUser.uid) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const adminRes = await verifyAdminBearer(req.headers.authorization);
+    const actorIsAdmin = adminRes.ok;
+
+    const rawOps = Array.isArray(req.body?.ops) ? req.body.ops : [];
+    let applied = 0;
+
+    for (const rawOp of rawOps.slice(0, 400)) {
+      if (!rawOp || typeof rawOp !== 'object') continue;
+      const opType = rawOp.type === 'delete' || rawOp.type === 'update' ? rawOp.type : 'set';
+      if (!isValidDocSegments(rawOp.segments)) continue;
+      const resolvedData =
+        rawOp.data && typeof rawOp.data === 'object' && !Array.isArray(rawOp.data)
+          ? (resolveMirrorSentinels(rawOp.data) as Record<string, unknown>)
+          : undefined;
+
+      if (!canAccessMirrorWrite(rawOp.segments, resolvedData, authUser.uid, actorIsAdmin)) {
+        continue;
+      }
+
+      const pathKey = rawOp.segments.join('/');
+      if (opType === 'delete') {
+        delete dbMirrorStore.docs[pathKey];
+      } else if (opType === 'update' || rawOp.merge !== false) {
+        const prev = dbMirrorStore.docs[pathKey] ?? {};
+        dbMirrorStore.docs[pathKey] = { ...prev, ...(resolvedData ?? {}) };
+      } else {
+        dbMirrorStore.docs[pathKey] = { ...(resolvedData ?? {}) };
+      }
+      applied += 1;
+    }
+
+    if (applied > 0) {
+      scheduleSaveDbMirror(true);
+    }
+    res.json({ ok: true, applied });
+  });
+
+  app.post('/api/db/mirror/sync-snapshot', async (req, res) => {
+    const authUser = await verifyUserBearer(req.headers.authorization);
+    if (!authUser.ok || !authUser.uid) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const uid = authUser.uid;
+    const b = req.body as Record<string, unknown>;
+    let changed = 0;
+
+    if (b.account && typeof b.account === 'object') {
+      dbMirrorStore.docs[`users/${uid}`] = {
+        ...(dbMirrorStore.docs[`users/${uid}`] ?? {}),
+        ...(resolveMirrorSentinels(b.account) as Record<string, unknown>),
+      };
+      changed += 1;
+    }
+    if (b.privateInfo && typeof b.privateInfo === 'object') {
+      dbMirrorStore.docs[`users/${uid}/private/info`] = {
+        ...(dbMirrorStore.docs[`users/${uid}/private/info`] ?? {}),
+        ...(resolveMirrorSentinels(b.privateInfo) as Record<string, unknown>),
+      };
+      changed += 1;
+    }
+    if (b.prefs && typeof b.prefs === 'object') {
+      dbMirrorStore.docs[`users/${uid}/private/prefs`] = {
+        ...(dbMirrorStore.docs[`users/${uid}/private/prefs`] ?? {}),
+        ...(resolveMirrorSentinels(b.prefs) as Record<string, unknown>),
+      };
+      changed += 1;
+    }
+
+    const arrayMaps: [string, string][] = [
+      ['bets', 'bets'],
+      ['deposits', 'deposits'],
+      ['withdrawals', 'withdrawals'],
+      ['transactions', 'transactions'],
+      ['crashBets', 'crash_bets'],
+      ['coinFlips', 'coin_flips'],
+      ['jackpotEntries', 'jackpot_entries'],
+      ['notifications', 'notifications'],
+    ];
+
+    for (const [field, col] of arrayMaps) {
+      const arr = b[field];
+      if (!Array.isArray(arr)) continue;
+      for (const item of arr.slice(0, 80)) {
+        if (item && typeof item === 'object' && typeof (item as { id?: unknown }).id === 'string') {
+          const docRec = resolveMirrorSentinels(item) as Record<string, unknown>;
+          if (docRec.uid === uid) {
+            dbMirrorStore.docs[`${col}/${String(docRec.id)}`] = docRec;
+            changed += 1;
+          }
+        }
+      }
+    }
+
+    if (changed > 0) {
+      scheduleSaveDbMirror(false);
+    }
+    res.json({ ok: true, synced: changed });
+  });
+
+  app.get('/api/db/mirror/admin-state', async (req, res) => {
+    const adminCheck = await verifyAdminBearer(req.headers.authorization);
+    if (!adminCheck.ok) {
+      res.status(403).json({ error: 'Admin access required.' });
+      return;
+    }
+    const users: { account: Record<string, unknown>; priv: Record<string, unknown> | null }[] = [];
+    const withdrawals: Record<string, unknown>[] = [];
+    const giftLogs: Record<string, unknown>[] = [];
+
+    for (const [k, v] of Object.entries(dbMirrorStore.docs)) {
+      if (k.startsWith('users/') && k.split('/').length === 2) {
+        const uid = k.slice('users/'.length);
+        users.push({
+          account: v,
+          priv: dbMirrorStore.docs[`users/${uid}/private/info`] ?? null,
+        });
+      } else if (k.startsWith('withdrawals/') && k.split('/').length === 2) {
+        withdrawals.push(v);
+      } else if (k.startsWith('gift_logs/') && k.split('/').length === 2) {
+        giftLogs.push(v);
+      }
+    }
+
+    res.json({
+      ok: true,
+      users,
+      withdrawals,
+      giftLogs,
+      totalMirroredDocs: Object.keys(dbMirrorStore.docs).length,
+    });
+  });
+
+  app.get('/api/db/mirror/admin-user-bets/:uid', async (req, res) => {
+    const adminCheck = await verifyAdminBearer(req.headers.authorization);
+    if (!adminCheck.ok) {
+      res.status(403).json({ error: 'Admin access required.' });
+      return;
+    }
+    const targetUid = String(req.params.uid || '').trim();
+    const list: Record<string, unknown>[] = [];
+    for (const [k, v] of Object.entries(dbMirrorStore.docs)) {
+      if (k.startsWith('bets/') && k.split('/').length === 2 && v.uid === targetUid) {
+        list.push(v);
+      }
+    }
+    list.sort((a, b) => String(b.id ?? '').localeCompare(String(a.id ?? '')));
+    res.json({ ok: true, bets: list.slice(0, 80) });
+  });
+
+  app.post('/api/db/mirror/admin-snapshot', async (req, res) => {
+    const adminCheck = await verifyAdminBearer(req.headers.authorization);
+    if (!adminCheck.ok) {
+      res.status(403).json({ error: 'Admin access required.' });
+      return;
+    }
+    const b = req.body as Record<string, unknown>;
+    let changed = 0;
+
+    if (Array.isArray(b.users)) {
+      for (const row of b.users.slice(0, 200)) {
+        if (!row || typeof row !== 'object') continue;
+        const r = row as { account?: Record<string, unknown>; priv?: Record<string, unknown> | null };
+        const uid = typeof r.account?.uid === 'string' ? r.account.uid : '';
+        if (!uid) continue;
+        if (r.account) {
+          dbMirrorStore.docs[`users/${uid}`] = resolveMirrorSentinels(r.account) as Record<string, unknown>;
+          changed += 1;
+        }
+        if (r.priv) {
+          dbMirrorStore.docs[`users/${uid}/private/info`] = resolveMirrorSentinels(r.priv) as Record<string, unknown>;
+          changed += 1;
+        }
+      }
+    }
+    if (Array.isArray(b.withdrawals)) {
+      for (const w of b.withdrawals.slice(0, 120)) {
+        if (w && typeof w === 'object' && typeof (w as { id?: unknown }).id === 'string') {
+          dbMirrorStore.docs[`withdrawals/${String((w as { id: string }).id)}`] = resolveMirrorSentinels(w) as Record<string, unknown>;
+          changed += 1;
+        }
+      }
+    }
+    if (Array.isArray(b.giftLogs)) {
+      for (const g of b.giftLogs.slice(0, 80)) {
+        if (g && typeof g === 'object' && typeof (g as { id?: unknown }).id === 'string') {
+          dbMirrorStore.docs[`gift_logs/${String((g as { id: string }).id)}`] = resolveMirrorSentinels(g) as Record<string, unknown>;
+          changed += 1;
+        }
+      }
+    }
+    if (changed > 0) {
+      scheduleSaveDbMirror(false);
+    }
+    res.json({ ok: true, synced: changed });
+  });
+
+  // --- Full-Page Predictor Website API Endpoints ---
+  app.get('/api/predictor/config', (_req, res) => {
+    res.json({
+      predictorPublic: paymentSettings.predictorPublic,
+      requireKey: !paymentSettings.predictorPublic,
+      games: PREDICTOR_GAME_CATALOG,
+    });
+  });
+
+  app.get('/api/predictor/snapshot', async (req, res) => {
+    const access = await verifyPredictorAccess(req);
+    if (!access.ok) {
+      res.status(401).json({ error: access.error, privateMode: true });
+      return;
+    }
+    const aviator = buildAviatorPredictionPayload({ count: 6 });
+    const sports = buildSportsPredictionPayload({ limit: 8, status: 'upcoming_or_live' });
+    const jackpots = buildJackpotsPredictionPayload();
+    res.json({
+      accessMode: access.mode,
+      predictorPublic: paymentSettings.predictorPublic,
+      aviator,
+      sports,
+      jackpots,
+      games: PREDICTOR_GAME_CATALOG,
+    });
+  });
+
+  app.post('/api/predictor/game', async (req, res) => {
+    const access = await verifyPredictorAccess(req);
+    if (!access.ok) {
+      res.status(401).json({ error: access.error, privateMode: true });
+      return;
+    }
+    const rawGame = typeof req.body?.gameId === 'string' ? req.body.gameId : 'aviator';
+    const gameId = normalizeCasinoGameId(rawGame);
+    const forceNew = Boolean(req.body?.reseed);
+
+    if (gameId === 'aviator') {
+      res.json(buildAviatorPredictionPayload({ count: 6, reseedNext: forceNew }));
+      return;
+    }
+    if (gameId === 'sports') {
+      res.json(
+        buildSportsPredictionPayload({
+          matchId: typeof req.body?.matchId === 'string' ? req.body.matchId : undefined,
+          sport: typeof req.body?.sport === 'string' ? req.body.sport : 'all',
+          limit: Number(req.body?.limit) || 12,
+        }),
+      );
+      return;
+    }
+    if (gameId === 'jackpots') {
+      res.json(
+        buildJackpotsPredictionPayload({
+          jackpotId: typeof req.body?.jackpotId === 'string' ? req.body.jackpotId : undefined,
+        }),
+      );
+      return;
+    }
+
+    const payload = buildCasinoPredictionPayload(gameId, req.body ?? {}, forceNew);
+    if (!payload) {
+      res.status(404).json({ error: `Unsupported gameId: ${rawGame}` });
+      return;
+    }
+    res.json(payload);
+  });
+
+  // --- CORS-Enabled External Developer Prediction API (/api/v1/*) ---
+  app.use('/api/v1', (req, res, next) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, x-api-key, Authorization');
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
+
+  app.get('/api/v1/docs', (req, res) => {
+    const host = req.get('host') || `localhost:${PORT}`;
+    const proto = req.headers['x-forwarded-proto'] || req.protocol || 'http';
+    const baseUrl = `${proto}://${host}`;
+    res.json({
+      name: 'VieBet Unified Pre-Seed & Predictor API',
+      version: '1.0.0',
+      baseUrl,
+      authentication: {
+        header: 'x-api-key: vb_live_<your_key>',
+        bearerAlternative: 'Authorization: Bearer vb_live_<your_key>',
+        note: 'All games share the exact same Admin-issued API key, while each game exposes dedicated GET and POST routes.',
+      },
+      endpoints: PREDICTOR_GAME_CATALOG,
+    });
+  });
+
+  function requireExternalApiKey(
+    req: express.Request,
+    res: express.Response,
+    next: express.NextFunction,
+  ) {
+    const check = verifyApiKeyHeader(req);
+    if (!check.ok) {
+      res.status(401).json({ error: check.error });
+      return;
+    }
+    next();
+  }
+
+  // Aviator Crash: GET (inspect current + upcoming) & POST (optionally re-seed next round + predict)
+  app.get('/api/v1/aviator/next-crash', requireExternalApiKey, (req, res) => {
+    const count = Number(req.query.count) || 5;
+    res.json(buildAviatorPredictionPayload({ count }));
+  });
+
+  app.post('/api/v1/aviator/predict', requireExternalApiKey, (req, res) => {
+    const count = Number(req.body?.count) || 5;
+    const reseedNext = req.body?.reseedNext !== false;
+    res.json(buildAviatorPredictionPayload({ count, reseedNext }));
+  });
+
+  // Sportsbook: GET & POST
+  app.get('/api/v1/sports/predict', requireExternalApiKey, (req, res) => {
+    res.json(
+      buildSportsPredictionPayload({
+        matchId: typeof req.query.matchId === 'string' ? req.query.matchId : undefined,
+        sport: typeof req.query.sport === 'string' ? req.query.sport : 'all',
+        status: typeof req.query.status === 'string' ? req.query.status : 'upcoming_or_live',
+        limit: Number(req.query.limit) || 20,
+      }),
+    );
+  });
+
+  app.post('/api/v1/sports/predict', requireExternalApiKey, (req, res) => {
+    res.json(
+      buildSportsPredictionPayload({
+        matchId: typeof req.body?.matchId === 'string' ? req.body.matchId : undefined,
+        sport: typeof req.body?.sport === 'string' ? req.body.sport : 'all',
+        status: typeof req.body?.status === 'string' ? req.body.status : 'upcoming_or_live',
+        limit: Number(req.body?.limit) || 20,
+      }),
+    );
+  });
+
+  // Jackpots: GET & POST
+  app.get('/api/v1/jackpots/predict', requireExternalApiKey, (req, res) => {
+    res.json(
+      buildJackpotsPredictionPayload({
+        jackpotId: typeof req.query.jackpotId === 'string' ? req.query.jackpotId : undefined,
+      }),
+    );
+  });
+
+  app.post('/api/v1/jackpots/predict', requireExternalApiKey, (req, res) => {
+    res.json(
+      buildJackpotsPredictionPayload({
+        jackpotId: typeof req.body?.jackpotId === 'string' ? req.body.jackpotId : undefined,
+      }),
+    );
+  });
+
+  // Instant Flight Crash Games (jetx, air-ace, navigator, fury-flight): GET & POST
+  app.get('/api/v1/flight/:gameId', requireExternalApiKey, (req, res) => {
+    const gameId = normalizeCasinoGameId(req.params.gameId);
+    if (!['jetx', 'air-ace', 'navigator', 'fury-flight'].includes(gameId)) {
+      res.status(404).json({ error: `Unknown flight game: ${req.params.gameId}` });
+      return;
+    }
+    const payload = buildCasinoPredictionPayload(gameId, req.query as Record<string, unknown>, false);
+    res.json(payload);
+  });
+
+  app.post('/api/v1/flight/predict', requireExternalApiKey, (req, res) => {
+    const gameId = normalizeCasinoGameId(typeof req.body?.gameId === 'string' ? req.body.gameId : 'jetx');
+    if (!['jetx', 'air-ace', 'navigator', 'fury-flight'].includes(gameId)) {
+      res.status(404).json({ error: `Unknown flight game: ${gameId}` });
+      return;
+    }
+    const payload = buildCasinoPredictionPayload(gameId, req.body ?? {}, true);
+    res.json(payload);
+  });
+
+  // All Casino Games (coinflip, roulette, mines, tower, hilo, penalty, blackjack, poker, slot777, wheel, dice, plinko, keno, baccarat, scratch, limbo, sicbo): GET & POST
+  app.get('/api/v1/casino/:gameId', requireExternalApiKey, (req, res) => {
+    const payload = buildCasinoPredictionPayload(
+      req.params.gameId,
+      req.query as Record<string, unknown>,
+      false,
+    );
+    if (!payload) {
+      res.status(404).json({ error: `Unknown casino game: ${req.params.gameId}` });
+      return;
+    }
+    res.json(payload);
+  });
+
+  app.post('/api/v1/casino/:gameId/predict', requireExternalApiKey, (req, res) => {
+    const payload = buildCasinoPredictionPayload(req.params.gameId, req.body ?? {}, true);
+    if (!payload) {
+      res.status(404).json({ error: `Unknown casino game: ${req.params.gameId}` });
+      return;
+    }
+    res.json(payload);
   });
 
   const isProd = process.env.NODE_ENV === 'production';

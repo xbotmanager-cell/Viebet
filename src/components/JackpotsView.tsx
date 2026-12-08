@@ -27,6 +27,7 @@ interface JackpotsViewProps {
   selections: BetSelectionItem[];
   onToggleSelection: (item: BetSelectionItem) => void;
   onOpenBetslip?: () => void;
+  onOpenWallet?: (tab?: 'deposit' | 'withdraw') => void;
 }
 
 function parseTeamsFromLabel(label: string): { homeName: string; awayName: string } {
@@ -50,12 +51,15 @@ export function JackpotsView({
   selections,
   onToggleSelection,
   onOpenBetslip,
+  onOpenWallet,
 }: JackpotsViewProps) {
   const {
     firebaseUser,
     privateInfo,
     jackpots,
     jackpotEntries,
+    isBettingPausedByBalance,
+    balancePauseReason,
     signInWithGoogle,
     enterJackpot,
   } = useAuth();
@@ -950,6 +954,24 @@ export function JackpotsView({
                     )}
                   </div>
 
+                  {isBettingPausedByBalance && (
+                    <div className="px-3 py-2.5 rounded-lg text-xs font-bold border border-amber-400/50 bg-amber-500/15 text-amber-800 dark:text-amber-200 space-y-2">
+                      <div className="font-black text-amber-900 dark:text-amber-300">
+                        Betting Paused — Balance Limit Reached
+                      </div>
+                      <p className="text-[11px] font-semibold">{balancePauseReason}</p>
+                      {onOpenWallet && (
+                        <button
+                          type="button"
+                          onClick={() => onOpenWallet('withdraw')}
+                          className="w-full rounded-lg bg-[#9CE800] py-2 text-[11px] font-black uppercase text-[#1B2023] hover:brightness-105 cursor-pointer"
+                        >
+                          Withdraw to Resume Betting
+                        </button>
+                      )}
+                    </div>
+                  )}
+
                   {msg && (
                     <div
                       className={`px-3 py-2 rounded-lg text-xs font-bold border ${
@@ -964,17 +986,19 @@ export function JackpotsView({
 
                   <button
                     type="button"
-                    disabled={busy || activePool.status !== 'open'}
+                    disabled={busy || activePool.status !== 'open' || isBettingPausedByBalance}
                     onClick={() => void handleSubmit()}
                     className="w-full py-3.5 rounded-xl bg-[#9CE800] hover:bg-[#ADFA0D] disabled:opacity-50 text-[#1B2023] text-sm font-black cursor-pointer transition"
                   >
                     {!firebaseUser
                       ? 'Login to Enter Jackpot'
-                      : activePool.status !== 'open'
-                        ? 'Jackpot Settled — Select Open Pool Above'
-                        : busy
-                          ? 'Submitting Ticket...'
-                          : `Place Jackpot Ticket (${totalPicksMade}/${totalLegs}) · ${activePool.entryFee.toLocaleString()} TZS`}
+                      : isBettingPausedByBalance
+                        ? 'Betting Paused — Withdraw Below 100M to Resume'
+                        : activePool.status !== 'open'
+                          ? 'Jackpot Settled — Select Open Pool Above'
+                          : busy
+                            ? 'Submitting Ticket...'
+                            : `Place Jackpot Ticket (${totalPicksMade}/${totalLegs}) · ${activePool.entryFee.toLocaleString()} TZS`}
                   </button>
                 </div>
               </>

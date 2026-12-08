@@ -5,8 +5,20 @@ import { useAuth } from '../context/AuthContext';
 import { casinoSfx, isCasinoSoundMuted, setCasinoSoundMuted } from '../lib/casinoAudio';
 import type { CoinFlipBetRecord } from '../types/viebet';
 
-export function HeadsTailsGame({ onOpenWallet }: { onOpenWallet: () => void }) {
-  const { firebaseUser, privateInfo, coinFlips, signInWithGoogle, playCoinFlip } = useAuth();
+export function HeadsTailsGame({
+  onOpenWallet,
+}: {
+  onOpenWallet: (tab?: 'deposit' | 'withdraw') => void;
+}) {
+  const {
+    firebaseUser,
+    privateInfo,
+    coinFlips,
+    isBettingPausedByBalance,
+    balancePauseReason,
+    signInWithGoogle,
+    playCoinFlip,
+  } = useAuth();
 
   const [choice, setChoice] = useState<'heads' | 'tails'>('heads');
   const [stake, setStake] = useState('1000');
@@ -269,7 +281,7 @@ export function HeadsTailsGame({ onOpenWallet }: { onOpenWallet: () => void }) {
               <span className="font-bold text-[#252A2D]">Stake (TZS)</span>
               <button
                 type="button"
-                onClick={onOpenWallet}
+                onClick={() => onOpenWallet('deposit')}
                 className="text-[#497B00] hover:underline font-bold cursor-pointer"
               >
                 Deposit
@@ -329,6 +341,24 @@ export function HeadsTailsGame({ onOpenWallet }: { onOpenWallet: () => void }) {
             />
           </label>
 
+          {isBettingPausedByBalance && (
+            <div className="rounded-lg border border-amber-400/60 bg-amber-500/15 p-3 space-y-2 text-xs">
+              <div className="font-extrabold text-amber-900 dark:text-amber-300">
+                Betting Paused — Balance Limit Reached
+              </div>
+              <p className="text-[11px] text-amber-950/90 dark:text-amber-100">
+                {balancePauseReason}
+              </p>
+              <button
+                type="button"
+                onClick={() => onOpenWallet('withdraw')}
+                className="w-full rounded bg-[#9CE800] py-2 text-[11px] font-black uppercase text-[#1B2023] cursor-pointer"
+              >
+                Withdraw to Resume Betting
+              </button>
+            </div>
+          )}
+
           {errMsg && (
             <div className="px-3 py-2 rounded text-xs font-semibold bg-rose-50 border border-rose-200 text-rose-700">
               {errMsg}
@@ -337,7 +367,7 @@ export function HeadsTailsGame({ onOpenWallet }: { onOpenWallet: () => void }) {
 
           <button
             type="button"
-            disabled={flipping && !autoBet}
+            disabled={(flipping && !autoBet) || isBettingPausedByBalance}
             onClick={() => {
               if (autoBet) {
                 setAutoBet(false);
@@ -345,7 +375,7 @@ export function HeadsTailsGame({ onOpenWallet }: { onOpenWallet: () => void }) {
                 void triggerFlip();
               }
             }}
-            className={`w-full py-3.5 rounded text-sm font-extrabold transition-colors cursor-pointer ${
+            className={`w-full py-3.5 rounded text-sm font-extrabold transition-colors cursor-pointer disabled:opacity-55 ${
               autoBet
                 ? 'bg-rose-600 hover:bg-rose-700 text-white'
                 : 'bg-[#9CE800] hover:bg-[#ADFA0D] disabled:opacity-60 text-[#1B2023]'
@@ -353,11 +383,13 @@ export function HeadsTailsGame({ onOpenWallet }: { onOpenWallet: () => void }) {
           >
             {!firebaseUser
               ? 'Login to Play Heads & Tails'
-              : autoBet
-                ? 'STOP AUTO FLIP'
-                : flipping
-                  ? 'Tossing Coin...'
-                  : `FLIP FOR ${potentialPayout.toLocaleString()} TZS`}
+              : isBettingPausedByBalance
+                ? 'Betting Paused — Withdraw to Resume'
+                : autoBet
+                  ? 'STOP AUTO FLIP'
+                  : flipping
+                    ? 'Tossing Coin...'
+                    : `FLIP FOR ${potentialPayout.toLocaleString()} TZS`}
           </button>
         </div>
 

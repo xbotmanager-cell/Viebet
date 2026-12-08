@@ -1,24 +1,38 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { collection, doc, getDoc, getDocs, onSnapshot } from 'firebase/firestore';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { collection, doc, getDoc, getDocs, limit, query } from 'firebase/firestore';
 import {
+  AlertTriangle,
+  ArrowLeftRight,
   BadgeCheck,
   Banknote,
   BarChart2,
+  Check,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
   ClipboardList,
+  Copy,
+  Database,
+  ExternalLink,
   Gift,
+  Globe,
+  KeyRound,
   Lock,
   Megaphone,
   MinusCircle,
+  PauseCircle,
+  PlayCircle,
   PlusCircle,
+  Power,
   RefreshCw,
   Search,
+  Server,
   Shield,
   ShieldCheck,
   SlidersHorizontal,
+  Trash2,
   Trophy,
+  Unlock,
   Users,
   Wallet,
   XCircle,
@@ -26,16 +40,37 @@ import {
 import { useAuth, type ReauditResultSummary } from '../context/AuthContext';
 import { SPORTS_META } from '../lib/catalog';
 import {
+  clearQuotaFlagsToday,
+  DEFAULT_SECONDARY_FIREBASE_CONFIG,
+  getActiveDb,
+  initSecondaryFirebase,
+  isMirrorFallbackActive,
+  reportDbQuotaExceeded,
+  reportSecondaryPermissionDenied,
+  SECONDARY_FIRESTORE_RULES_TEMPLATE,
+  setFailoverPolicy,
+  signInSecondaryWithGoogle,
+  signOutSecondary,
+  syncAllBetweenDatabases,
+  type FailoverPolicy,
+  type SecondaryFirebaseConfig,
+} from '../lib/dualDb';
+import {
   ADMIN_EMAIL,
+  BALANCE_PAUSE_THRESHOLD,
   DEFAULT_MAX_BET,
   DEFAULT_MAX_WIN,
+  FIRESTORE_UPGRADE_URL,
   MAX_DEPOSIT,
   MAX_WITHDRAWAL,
   MIN_DEPOSIT,
   MIN_WITHDRAWAL,
   OperationType,
-  db,
+  buildFirestoreErrorInfo,
+  firebaseConfig,
   handleFirestoreError,
+  isFirestorePermissionError,
+  isFirestoreQuotaError,
 } from '../lib/firebase';
 import type { SimEvent } from '../lib/sim/types';
 import type {
@@ -118,7 +153,19 @@ interface AdminUserRow {
   priv: UserPrivateInfo | null;
 }
 
-type AdminTab = 'users' | 'results' | 'pays' | 'gifts';
+interface AdminApiKeyItem {
+  id: string;
+  name: string;
+  prefix: string;
+  last4: string;
+  active: boolean;
+  scope: 'all';
+  createdAt: number;
+  lastUsedAt?: number;
+  requestCount: number;
+}
+
+type AdminTab = 'users' | 'results' | 'pays' | 'gifts' | 'predictor' | 'database';
 
 function formatAdminEvent(ev: SimEvent, homeName: string, awayName: string) {
   const sideName = ev.side === 'home' ? homeName : ev.side === 'away' ? awayName : '';
@@ -148,13 +195,21 @@ function formatAdminEvent(ev: SimEvent, homeName: string, awayName: string) {
   }
 }
 
-export function AdminView({ upcomingMatches }: { upcomingMatches: PublicMatch[] }) {
+export function AdminView({
+  upcomingMatches,
+  onOpenPredictor,
+}: {
+  upcomingMatches: PublicMatch[];
+  onOpenPredictor?: () => void;
+}) {
   const {
     firebaseUser,
     isAdmin,
     jackpots,
     paymentSettings,
     effectiveLimits,
+    dualDbStatus,
+    activeDbMode,
     sendGiftToUser,
     sendGiftToAllUsers,
     approveWithdrawal,
@@ -165,6 +220,9 @@ export function AdminView({ upcomingMatches }: { upcomingMatches: PublicMatch[] 
     adjustUserBalance,
     setUserVerified,
     setUserAdminPower,
+    setPredictorVisibility,
+    setUserBettingPause,
+    bulkHandleHighBalanceUsers,
     sendAdminAnnouncement,
     createJackpotPool,
     settleJackpotPool,
@@ -195,12 +253,101 @@ export function AdminView({ upcomingMatches }: { upcomingMatches: PublicMatch[] 
   const [maxWdInput, setMaxWdInput] = useState(String(paymentSettings.maxWithdrawal));
   const [maxWinInput, setMaxWinInput] = useState(String(paymentSettings.maxWinAmount));
   const [maxBetInput, setMaxBetInput] = useState(String(paymentSettings.maxBetAmount));
+  const [balancePauseInput, setBalancePauseInput] = useState(
+    String(paymentSettings.balancePauseThreshold ?? BALANCE_PAUSE_THRESHOLD),
+  );
   const [blackSysOn, setBlackSysOn] = useState(paymentSettings.blackSystemEnabled);
   const [settingsBusy, setSettingsBusy] = useState(false);
   const [settingsMsg, setSettingsMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [auditBusy, setAuditBusy] = useState(false);
   const [auditResult, setAuditResult] = useState<ReauditResultSummary | null>(null);
   const [auditError, setAuditError] = useState<string | null>(null);
+
+  // PREDICTOR & API KEYS state
+  const [apiKeys, setApiKeys] = useState<AdminApiKeyItem[]>([]);
+  const [apiKeysBusy, setApiKeysBusy] = useState(false);
+  const [newKeyName, setNewKeyName] = useState('External Predictor Site');
+  const [newlyGeneratedKey, setNewlyGeneratedKey] = useState<string | null>(null);
+  const [apiKeyMsg, setApiKeyMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [copiedNewKey, setCopiedNewKey] = useState(false);
+
+  // HIGH BALANCE RULE bulk helper state & quota warning
+  const [highBalanceBusy, setHighBalanceBusy] = useState(false);
+  const [highBalanceMsg, setHighBalanceMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [quotaWarning, setQuotaWarning] = useState<string | null>(null);
+  const usersLoadedRef = useRef(false);
+  const giftsLoadedRef = useRef(false);
+  const withdrawalsLoadedRef = useRef(false);
+
+  // DUAL DATABASE (Secondary Account Failover & Sync) state
+  const [secConfigPaste, setSecConfigPaste] = useState('');
+  const [secApiKey, setSecApiKey] = useState(
+    () => dualDbStatus.config?.apiKey || DEFAULT_SECONDARY_FIREBASE_CONFIG.apiKey,
+  );
+  const [secAuthDomain, setSecAuthDomain] = useState(
+    () => dualDbStatus.config?.authDomain || DEFAULT_SECONDARY_FIREBASE_CONFIG.authDomain,
+  );
+  const [secProjectId, setSecProjectId] = useState(
+    () => dualDbStatus.config?.projectId || DEFAULT_SECONDARY_FIREBASE_CONFIG.projectId,
+  );
+  const [secAppId, setSecAppId] = useState(
+    () => dualDbStatus.config?.appId || DEFAULT_SECONDARY_FIREBASE_CONFIG.appId,
+  );
+  const [secDbId, setSecDbId] = useState(
+    () =>
+      dualDbStatus.config?.firestoreDatabaseId ||
+      DEFAULT_SECONDARY_FIREBASE_CONFIG.firestoreDatabaseId,
+  );
+  const [dbBusy, setDbBusy] = useState(false);
+  const [dbMsg, setDbMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [syncProgress, setSyncProgress] = useState<string | null>(null);
+  const [syncSummary, setSyncSummary] = useState<{
+    totalDocs: number;
+    collections: Record<string, number>;
+    errors: string[];
+  } | null>(null);
+  const [copiedRules, setCopiedRules] = useState(false);
+
+  useEffect(() => {
+    if (dualDbStatus.config) {
+      setSecApiKey((prev) => prev || dualDbStatus.config?.apiKey || '');
+      setSecAuthDomain((prev) => prev || dualDbStatus.config?.authDomain || '');
+      setSecProjectId((prev) => prev || dualDbStatus.config?.projectId || '');
+      setSecAppId((prev) => prev || dualDbStatus.config?.appId || '');
+      setSecDbId((prev) => prev || dualDbStatus.config?.firestoreDatabaseId || '(default)');
+    }
+  }, [dualDbStatus.config]);
+
+  useEffect(() => {
+    usersLoadedRef.current = false;
+    withdrawalsLoadedRef.current = false;
+    giftsLoadedRef.current = false;
+    setQuotaWarning(null);
+  }, [activeDbMode]);
+
+  const reportFirestoreFailure = useCallback(
+    (err: unknown, op: OperationType, path: string) => {
+      if (isFirestoreQuotaError(err)) {
+        console.error(
+          'Firestore Quota Exceeded:',
+          JSON.stringify(buildFirestoreErrorInfo(err, op, path)),
+        );
+        const switched = reportDbQuotaExceeded(activeDbMode);
+        if (switched) {
+          setQuotaWarning(
+            `Database 1 daily quota exceeded — automatically failed over to Backup Database #2.`,
+          );
+        } else {
+          setQuotaWarning(
+            `Firestore free daily read limit exceeded (resets daily at midnight Pacific). Connect a Secondary Firebase Account under the DB Sync tab to continue immediately without interruption.`,
+          );
+        }
+        return;
+      }
+      handleFirestoreError(err, op, path);
+    },
+    [activeDbMode],
+  );
 
   useEffect(() => {
     setCustomLimitsOn(paymentSettings.customLimitsEnabled);
@@ -210,6 +357,7 @@ export function AdminView({ upcomingMatches }: { upcomingMatches: PublicMatch[] 
     setMaxWdInput(String(paymentSettings.maxWithdrawal));
     setMaxWinInput(String(paymentSettings.maxWinAmount));
     setMaxBetInput(String(paymentSettings.maxBetAmount));
+    setBalancePauseInput(String(paymentSettings.balancePauseThreshold ?? BALANCE_PAUSE_THRESHOLD));
     setBlackSysOn(paymentSettings.blackSystemEnabled);
   }, [paymentSettings]);
 
@@ -292,63 +440,210 @@ export function AdminView({ upcomingMatches }: { upcomingMatches: PublicMatch[] 
     };
   }, [firebaseUser, isAdmin, selectedMatchId]);
 
+  const fetchAdminMirrorState = useCallback(async () => {
+    if (!firebaseUser) return null;
+    try {
+      const token = await firebaseUser.getIdToken();
+      const res = await fetch('/api/db/mirror/admin-state', {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (res.ok) {
+        return (await res.json()) as {
+          users?: AdminUserRow[];
+          withdrawals?: WithdrawalRecord[];
+          giftLogs?: GiftLogRecord[];
+        };
+      }
+    } catch {
+      // ignore
+    }
+    return null;
+  }, [firebaseUser]);
+
   const loadUsers = useCallback(async () => {
     if (!isAdmin) return;
+    if (isMirrorFallbackActive()) {
+      const mirrorData = await fetchAdminMirrorState();
+      if (mirrorData?.users) {
+        setUsersList(mirrorData.users);
+        if (mirrorData.users.length > 0) {
+          setTargetUid((prev) => prev || mirrorData.users![0].account.uid);
+        }
+        setQuotaWarning(null);
+      }
+      return;
+    }
+
     try {
-      const snap = await getDocs(collection(db, 'users'));
-      const rows: AdminUserRow[] = [];
-      for (const u of snap.docs) {
-        const acc = u.data() as UserAccount;
-        const pSnap = await getDoc(doc(db, 'users', u.id, 'private', 'info'));
-        rows.push({
-          account: acc,
-          priv: pSnap.exists() ? (pSnap.data() as UserPrivateInfo) : null,
+      const db = getActiveDb();
+      const snap = await getDocs(query(collection(db, 'users'), limit(100)));
+      const rows: AdminUserRow[] = await Promise.all(
+        snap.docs.map(async (u) => {
+          const acc = u.data() as UserAccount;
+          const pSnap = await getDoc(doc(db, 'users', u.id, 'private', 'info'));
+          return {
+            account: acc,
+            priv: pSnap.exists() ? (pSnap.data() as UserPrivateInfo) : null,
+          };
+        }),
+      );
+      setUsersList(rows);
+      if (rows.length > 0) {
+        setTargetUid((prev) => prev || rows[0].account.uid);
+      }
+      setQuotaWarning(null);
+      if (firebaseUser) {
+        void firebaseUser.getIdToken().then((token) => {
+          void fetch('/api/db/mirror/admin-snapshot', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({ users: rows }),
+          }).catch(() => undefined);
         });
       }
-      setUsersList(rows);
-      if (rows.length > 0 && !targetUid) {
-        setTargetUid(rows[0].account.uid);
-      }
     } catch (err) {
-      handleFirestoreError(err, OperationType.LIST, 'users');
+      if (isFirestoreQuotaError(err)) {
+        reportDbQuotaExceeded(activeDbMode);
+      } else if (activeDbMode === 'secondary' && isFirestorePermissionError(err)) {
+        reportSecondaryPermissionDenied();
+      }
+      const mirrorData = await fetchAdminMirrorState();
+      if (mirrorData?.users) {
+        setUsersList(mirrorData.users);
+        if (mirrorData.users.length > 0) {
+          setTargetUid((prev) => prev || mirrorData.users![0].account.uid);
+        }
+        setQuotaWarning(null);
+      } else {
+        reportFirestoreFailure(err, OperationType.LIST, 'users');
+      }
     }
-  }, [isAdmin, targetUid]);
+  }, [isAdmin, activeDbMode, firebaseUser, fetchAdminMirrorState, reportFirestoreFailure]);
 
-  useEffect(() => {
+  const loadWithdrawals = useCallback(async () => {
     if (!isAdmin) return;
-    void fetchAdminMatches();
-  }, [isAdmin, fetchAdminMatches]);
-
-  useEffect(() => {
-    if (!isAdmin) return;
-    void loadUsers();
-    const unsubGifts = onSnapshot(
-      collection(db, 'gift_logs'),
-      (snap) => {
-        const list = snap.docs.map((d) => d.data() as GiftLogRecord);
-        list.sort((a, b) => String(b.id).localeCompare(String(a.id)));
-        setGiftLogs(list);
-      },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'gift_logs'),
-    );
-    const unsubWithdrawals = onSnapshot(
-      collection(db, 'withdrawals'),
-      (snap) => {
-        const list = snap.docs.map((d) => d.data() as WithdrawalRecord);
+    if (isMirrorFallbackActive()) {
+      const mirrorData = await fetchAdminMirrorState();
+      if (mirrorData?.withdrawals) {
+        const list = [...mirrorData.withdrawals];
         list.sort((a, b) => {
           if (a.status === 'pending' && b.status !== 'pending') return -1;
           if (a.status !== 'pending' && b.status === 'pending') return 1;
           return String(b.id).localeCompare(String(a.id));
         });
         setAllWithdrawals(list);
-      },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'withdrawals'),
-    );
-    return () => {
-      unsubGifts();
-      unsubWithdrawals();
-    };
-  }, [isAdmin, loadUsers]);
+        setQuotaWarning(null);
+      }
+      return;
+    }
+
+    try {
+      const db = getActiveDb();
+      const snap = await getDocs(query(collection(db, 'withdrawals'), limit(60)));
+      const list = snap.docs.map((d) => d.data() as WithdrawalRecord);
+      list.sort((a, b) => {
+        if (a.status === 'pending' && b.status !== 'pending') return -1;
+        if (a.status !== 'pending' && b.status === 'pending') return 1;
+        return String(b.id).localeCompare(String(a.id));
+      });
+      setAllWithdrawals(list);
+      setQuotaWarning(null);
+      if (firebaseUser) {
+        void firebaseUser.getIdToken().then((token) => {
+          void fetch('/api/db/mirror/admin-snapshot', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({ withdrawals: list }),
+          }).catch(() => undefined);
+        });
+      }
+    } catch (err) {
+      if (isFirestoreQuotaError(err)) {
+        reportDbQuotaExceeded(activeDbMode);
+      } else if (activeDbMode === 'secondary' && isFirestorePermissionError(err)) {
+        reportSecondaryPermissionDenied();
+      }
+      const mirrorData = await fetchAdminMirrorState();
+      if (mirrorData?.withdrawals) {
+        const list = [...mirrorData.withdrawals];
+        list.sort((a, b) => {
+          if (a.status === 'pending' && b.status !== 'pending') return -1;
+          if (a.status !== 'pending' && b.status === 'pending') return 1;
+          return String(b.id).localeCompare(String(a.id));
+        });
+        setAllWithdrawals(list);
+        setQuotaWarning(null);
+      } else {
+        reportFirestoreFailure(err, OperationType.LIST, 'withdrawals');
+      }
+    }
+  }, [isAdmin, activeDbMode, firebaseUser, fetchAdminMirrorState, reportFirestoreFailure]);
+
+  const loadGiftLogs = useCallback(async () => {
+    if (!isAdmin) return;
+    if (isMirrorFallbackActive()) {
+      const mirrorData = await fetchAdminMirrorState();
+      if (mirrorData?.giftLogs) {
+        const list = [...mirrorData.giftLogs];
+        list.sort((a, b) => String(b.id).localeCompare(String(a.id)));
+        setGiftLogs(list);
+        setQuotaWarning(null);
+      }
+      return;
+    }
+
+    try {
+      const db = getActiveDb();
+      const snap = await getDocs(query(collection(db, 'gift_logs'), limit(40)));
+      const list = snap.docs.map((d) => d.data() as GiftLogRecord);
+      list.sort((a, b) => String(b.id).localeCompare(String(a.id)));
+      setGiftLogs(list);
+      setQuotaWarning(null);
+    } catch (err) {
+      if (isFirestoreQuotaError(err)) {
+        reportDbQuotaExceeded(activeDbMode);
+      } else if (activeDbMode === 'secondary' && isFirestorePermissionError(err)) {
+        reportSecondaryPermissionDenied();
+      }
+      const mirrorData = await fetchAdminMirrorState();
+      if (mirrorData?.giftLogs) {
+        const list = [...mirrorData.giftLogs];
+        list.sort((a, b) => String(b.id).localeCompare(String(a.id)));
+        setGiftLogs(list);
+        setQuotaWarning(null);
+      } else {
+        reportFirestoreFailure(err, OperationType.LIST, 'gift_logs');
+      }
+    }
+  }, [isAdmin, activeDbMode, fetchAdminMirrorState, reportFirestoreFailure]);
+
+  useEffect(() => {
+    if (!isAdmin) return;
+    void fetchAdminMatches();
+  }, [isAdmin, fetchAdminMatches]);
+
+  // Lazy, quota-efficient bounded loads only when needed (no always-on unbounded collection listeners)
+  useEffect(() => {
+    if (!isAdmin) return;
+    if ((tab === 'users' || tab === 'gifts') && !usersLoadedRef.current) {
+      usersLoadedRef.current = true;
+      void loadUsers();
+    }
+    if (tab === 'pays' && !withdrawalsLoadedRef.current) {
+      withdrawalsLoadedRef.current = true;
+      void loadWithdrawals();
+    }
+    if (tab === 'gifts' && !giftsLoadedRef.current) {
+      giftsLoadedRef.current = true;
+      void loadGiftLogs();
+    }
+  }, [isAdmin, tab, activeDbMode, loadUsers, loadWithdrawals, loadGiftLogs]);
 
   const uniqueDates = useMemo(
     () => Array.from(new Set(adminMatches.map((m) => m.dateStr).filter(Boolean))).sort(),
@@ -411,7 +706,7 @@ export function AdminView({ upcomingMatches }: { upcomingMatches: PublicMatch[] 
         ok: true,
         text: `Sent TSH ${Number(giftAmount).toLocaleString()} Gift to ${chosen.account.displayName}.`,
       });
-      await loadUsers();
+      await Promise.all([loadUsers(), loadGiftLogs()]);
     } catch (err) {
       setGiftMsg({ ok: false, text: err instanceof Error ? err.message : 'Gift failed.' });
     } finally {
@@ -429,7 +724,7 @@ export function AdminView({ upcomingMatches }: { upcomingMatches: PublicMatch[] 
         ok: true,
         text: `Sent TSH ${Number(allGiftAmount).toLocaleString()} Gift to all ${count} registered users!`,
       });
-      await loadUsers();
+      await Promise.all([loadUsers(), loadGiftLogs()]);
     } catch (err) {
       setGiftMsg({ ok: false, text: err instanceof Error ? err.message : 'Broadcast gift failed.' });
     } finally {
@@ -446,6 +741,7 @@ export function AdminView({ upcomingMatches }: { upcomingMatches: PublicMatch[] 
         ok: true,
         text: `Approved & marked paid: TSH ${w.amount.toLocaleString()} to ${w.phone}.`,
       });
+      await loadWithdrawals();
     } catch (err) {
       setWdMsg({ ok: false, text: err instanceof Error ? err.message : 'Approval failed.' });
     } finally {
@@ -462,7 +758,7 @@ export function AdminView({ upcomingMatches }: { upcomingMatches: PublicMatch[] 
         ok: true,
         text: `Rejected & refunded TSH ${w.amount.toLocaleString()} to ${w.displayName}.`,
       });
-      await loadUsers();
+      await Promise.all([loadUsers(), loadWithdrawals()]);
     } catch (err) {
       setWdMsg({ ok: false, text: err instanceof Error ? err.message : 'Rejection failed.' });
     } finally {
@@ -485,10 +781,15 @@ export function AdminView({ upcomingMatches }: { upcomingMatches: PublicMatch[] 
         maxBetAmount: Math.round(Number(maxBetInput) || DEFAULT_MAX_BET),
         blackSystemEnabled: blackSysOn,
         blackSystemPct: 30,
+        predictorPublic: paymentSettings.predictorPublic,
+        balancePauseThreshold: Math.max(
+          100_000,
+          Math.round(Number(balancePauseInput) || BALANCE_PAUSE_THRESHOLD),
+        ),
       });
       setSettingsMsg({
         ok: true,
-        text: 'Payment limits, largest win cap, max bet, and 30% clearance settings saved & synced live.',
+        text: 'Payment limits, 100M balance pause threshold, and clearance settings saved & synced live.',
       });
     } catch (err) {
       setSettingsMsg({
@@ -507,6 +808,7 @@ export function AdminView({ upcomingMatches }: { upcomingMatches: PublicMatch[] 
     setMaxWdInput(String(MAX_WITHDRAWAL));
     setMaxWinInput(String(DEFAULT_MAX_WIN));
     setMaxBetInput(String(DEFAULT_MAX_BET));
+    setBalancePauseInput(String(BALANCE_PAUSE_THRESHOLD));
   };
 
   const handleGlobalReaudit = async () => {
@@ -707,11 +1009,374 @@ export function AdminView({ upcomingMatches }: { upcomingMatches: PublicMatch[] 
     }
   };
 
+  const loadApiKeys = useCallback(async () => {
+    if (!firebaseUser || !isAdmin) return;
+    setApiKeysBusy(true);
+    try {
+      const token = await firebaseUser.getIdToken();
+      const res = await fetch('/api/admin/api-keys', {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!res.ok) return;
+      const data = (await res.json()) as { keys?: AdminApiKeyItem[] };
+      if (Array.isArray(data.keys)) setApiKeys(data.keys);
+    } finally {
+      setApiKeysBusy(false);
+    }
+  }, [firebaseUser, isAdmin]);
+
+  useEffect(() => {
+    if (tab === 'predictor') {
+      void loadApiKeys();
+    }
+  }, [tab, loadApiKeys]);
+
+  const handleCreateApiKey = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!firebaseUser) return;
+    setApiKeysBusy(true);
+    setApiKeyMsg(null);
+    setNewlyGeneratedKey(null);
+    try {
+      const token = await firebaseUser.getIdToken();
+      const res = await fetch('/api/admin/api-keys', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ name: newKeyName.trim() || 'VieBet Predictor Key' }),
+      });
+      const data = (await res.json()) as {
+        error?: string;
+        apiKey?: AdminApiKeyItem & { rawKey?: string };
+      };
+      if (!res.ok) {
+        setApiKeyMsg({ ok: false, text: data.error || 'Failed to generate API key.' });
+        return;
+      }
+      if (data.apiKey?.rawKey) {
+        setNewlyGeneratedKey(data.apiKey.rawKey);
+      }
+      setApiKeyMsg({ ok: true, text: 'API key generated. Copy it now before leaving this view.' });
+      await loadApiKeys();
+    } catch (err) {
+      setApiKeyMsg({ ok: false, text: err instanceof Error ? err.message : 'Key generation failed.' });
+    } finally {
+      setApiKeysBusy(false);
+    }
+  };
+
+  const handleToggleApiKeyActive = async (keyItem: AdminApiKeyItem) => {
+    if (!firebaseUser) return;
+    setApiKeysBusy(true);
+    try {
+      const token = await firebaseUser.getIdToken();
+      const res = await fetch(`/api/admin/api-keys/${encodeURIComponent(keyItem.id)}`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ active: !keyItem.active }),
+      });
+      if (res.ok) await loadApiKeys();
+    } finally {
+      setApiKeysBusy(false);
+    }
+  };
+
+  const handleDeleteApiKey = async (keyItem: AdminApiKeyItem) => {
+    if (!firebaseUser) return;
+    setApiKeysBusy(true);
+    try {
+      const token = await firebaseUser.getIdToken();
+      const res = await fetch(`/api/admin/api-keys/${encodeURIComponent(keyItem.id)}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (res.ok) await loadApiKeys();
+    } finally {
+      setApiKeysBusy(false);
+    }
+  };
+
+  const handleTogglePredictorVisibility = async () => {
+    setApiKeysBusy(true);
+    setApiKeyMsg(null);
+    try {
+      const nextPublic = !paymentSettings.predictorPublic;
+      await setPredictorVisibility(nextPublic);
+      setApiKeyMsg({
+        ok: true,
+        text: nextPublic
+          ? 'Predictor website is now PUBLIC (open to anyone).'
+          : 'Predictor website is now PRIVATE (requires Admin login or valid API key).',
+      });
+    } catch (err) {
+      setApiKeyMsg({ ok: false, text: err instanceof Error ? err.message : 'Failed to update visibility.' });
+    } finally {
+      setApiKeysBusy(false);
+    }
+  };
+
+  const handleToggleUserBettingPause = async (
+    row: AdminUserRow,
+    opts: { paused: boolean; exempt?: boolean },
+  ) => {
+    setUserActionMsg(null);
+    setUserActionBusy(true);
+    try {
+      await setUserBettingPause({
+        targetUid: row.account.uid,
+        paused: opts.paused,
+        exempt: opts.exempt,
+        reason: opts.exempt
+          ? 'Admin granted exemption from the 100,000,000 TSh balance pause rule.'
+          : opts.paused === false
+            ? 'Admin unlocked your betting permissions.'
+            : 'Admin paused betting pending withdrawal to or below balance threshold.',
+      });
+      setUserActionMsg({
+        ok: true,
+        text: 'Updated user high-balance betting rule settings.',
+      });
+      await loadUsers();
+    } catch (err) {
+      setUserActionMsg({ ok: false, text: err instanceof Error ? err.message : 'Update failed.' });
+    } finally {
+      setUserActionBusy(false);
+    }
+  };
+
+  const handleBulkHighBalanceAction = async (mode: 'pause_all' | 'exempt_all') => {
+    setHighBalanceBusy(true);
+    setHighBalanceMsg(null);
+    try {
+      const { scanned, updated } = await bulkHandleHighBalanceUsers(mode);
+      setHighBalanceMsg({
+        ok: true,
+        text:
+          mode === 'pause_all'
+            ? `Paused betting on ${updated} of ${scanned} scanned account(s) exceeding TSh ${effectiveLimits.balancePauseThreshold.toLocaleString()}.`
+            : `Exempted ${updated} of ${scanned} pre-existing high-balance account(s) from the TSh ${effectiveLimits.balancePauseThreshold.toLocaleString()} pause rule.`,
+      });
+      await loadUsers();
+    } catch (err) {
+      setHighBalanceMsg({ ok: false, text: err instanceof Error ? err.message : 'Bulk action failed.' });
+    } finally {
+      setHighBalanceBusy(false);
+    }
+  };
+
+  const handleParseFirebaseConfigPaste = () => {
+    setDbMsg(null);
+    const raw = secConfigPaste.trim();
+    if (!raw) {
+      setDbMsg({ ok: false, text: 'Paste your Account #2 Firebase Web config snippet first.' });
+      return;
+    }
+    const grab = (key: string): string => {
+      const re = new RegExp(`["']?${key}["']?\\s*:\\s*["']([^"']+)["']`, 'i');
+      return raw.match(re)?.[1]?.trim() || '';
+    };
+    const apiKey = grab('apiKey');
+    const authDomain = grab('authDomain');
+    const projectId = grab('projectId');
+    const appId = grab('appId');
+    const databaseId = grab('firestoreDatabaseId') || grab('databaseId') || '(default)';
+
+    if (!apiKey || !projectId || !appId) {
+      setDbMsg({
+        ok: false,
+        text: 'Could not detect apiKey, projectId, and appId from the pasted snippet. Fill fields manually below.',
+      });
+      return;
+    }
+    setSecApiKey(apiKey);
+    setSecProjectId(projectId);
+    setSecAuthDomain(authDomain || `${projectId}.firebaseapp.com`);
+    setSecAppId(appId);
+    setSecDbId(databaseId || '(default)');
+    setDbMsg({
+      ok: true,
+      text: `Parsed Firebase config for project "${projectId}". Click "Save & Connect Database #2".`,
+    });
+  };
+
+  const handleSaveSecondaryDb = async (e: React.FormEvent, overridePolicy?: FailoverPolicy) => {
+    e.preventDefault();
+    if (!firebaseUser) return;
+    setDbBusy(true);
+    setDbMsg(null);
+    try {
+      const nextPolicy = overridePolicy || dualDbStatus.policy;
+      const cfg: SecondaryFirebaseConfig = {
+        apiKey: secApiKey.trim(),
+        authDomain: secAuthDomain.trim() || `${secProjectId.trim()}.firebaseapp.com`,
+        projectId: secProjectId.trim(),
+        appId: secAppId.trim(),
+        firestoreDatabaseId: secDbId.trim() || '(default)',
+      };
+      if (!cfg.apiKey || !cfg.projectId || !cfg.appId || !cfg.authDomain) {
+        throw new Error('Provide apiKey, authDomain, projectId, and appId for Account #2.');
+      }
+      if (cfg.projectId === firebaseConfig.projectId) {
+        throw new Error(
+          'Database #2 projectId must belong to a DIFFERENT Firebase account/project than Primary.',
+        );
+      }
+      const token = await firebaseUser.getIdToken();
+      const res = await fetch('/api/admin/db/failover-config', {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          ...cfg,
+          failoverMode: nextPolicy,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
+      if (!res.ok) {
+        throw new Error(data.error || 'Failed to save Database #2 configuration.');
+      }
+      await initSecondaryFirebase(cfg);
+      setFailoverPolicy(nextPolicy);
+      setDbMsg({
+        ok: true,
+        text: `Connected Secondary Firebase (${cfg.projectId}). Now sign into Account #2 Google Auth & click Sync DB 1 -> DB 2.`,
+      });
+    } catch (err) {
+      setDbMsg({
+        ok: false,
+        text: err instanceof Error ? err.message : 'Unable to connect Database #2.',
+      });
+    } finally {
+      setDbBusy(false);
+    }
+  };
+
+  const handleChangeFailoverPolicy = async (nextPolicy: FailoverPolicy) => {
+    if (!firebaseUser) return;
+    setDbBusy(true);
+    setDbMsg(null);
+    try {
+      const token = await firebaseUser.getIdToken();
+      const res = await fetch('/api/admin/db/failover-config', {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          failoverMode: nextPolicy,
+          ...(dualDbStatus.config ? dualDbStatus.config : {}),
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
+      if (!res.ok) {
+        throw new Error(data.error || 'Failed to update failover policy.');
+      }
+      setFailoverPolicy(nextPolicy);
+      setDbMsg({
+        ok: true,
+        text:
+          nextPolicy === 'auto'
+            ? 'Failover set to AUTO — uses Database #1 and switches to Database #2 automatically on quota limit.'
+            : nextPolicy === 'secondary'
+              ? 'Active database forced to Backup Database #2.'
+              : 'Active database forced to Primary Database #1.',
+      });
+    } catch (err) {
+      setDbMsg({
+        ok: false,
+        text: err instanceof Error ? err.message : 'Failed to change failover policy.',
+      });
+    } finally {
+      setDbBusy(false);
+    }
+  };
+
+  const handleDisconnectSecondaryDb = async () => {
+    if (!firebaseUser) return;
+    setDbBusy(true);
+    setDbMsg(null);
+    try {
+      const token = await firebaseUser.getIdToken();
+      const res = await fetch('/api/admin/db/failover-config', {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!res.ok) throw new Error('Failed to reset Secondary DB configuration.');
+      await initSecondaryFirebase(DEFAULT_SECONDARY_FIREBASE_CONFIG);
+      setFailoverPolicy('auto');
+      setSecApiKey(DEFAULT_SECONDARY_FIREBASE_CONFIG.apiKey);
+      setSecAuthDomain(DEFAULT_SECONDARY_FIREBASE_CONFIG.authDomain);
+      setSecProjectId(DEFAULT_SECONDARY_FIREBASE_CONFIG.projectId);
+      setSecAppId(DEFAULT_SECONDARY_FIREBASE_CONFIG.appId);
+      setSecDbId(DEFAULT_SECONDARY_FIREBASE_CONFIG.firestoreDatabaseId);
+      setDbMsg({
+        ok: true,
+        text: `Reverted to hardcoded built-in Backup Database #2 (${DEFAULT_SECONDARY_FIREBASE_CONFIG.projectId}) with Auto Failover enabled.`,
+      });
+    } catch (err) {
+      setDbMsg({ ok: false, text: err instanceof Error ? err.message : 'Reset failed.' });
+    } finally {
+      setDbBusy(false);
+    }
+  };
+
+  const handleSyncDatabases = async (
+    direction: 'primary_to_secondary' | 'secondary_to_primary',
+  ) => {
+    setDbBusy(true);
+    setDbMsg(null);
+    setSyncSummary(null);
+    setSyncProgress('Starting full database mirror...');
+    try {
+      const res = await syncAllBetweenDatabases(direction, (msg) => setSyncProgress(msg));
+      setSyncSummary({
+        totalDocs: res.totalDocs,
+        collections: res.collections,
+        errors: res.errors,
+      });
+      setDbMsg({
+        ok: res.errors.length === 0,
+        text:
+          res.errors.length === 0
+            ? `Synced ${res.totalDocs.toLocaleString()} document(s) cleanly (${direction === 'primary_to_secondary' ? 'DB 1 -> DB 2' : 'DB 2 -> DB 1'}).`
+            : `Synced ${res.totalDocs.toLocaleString()} document(s) with ${res.errors.length} note(s). Check details below.`,
+      });
+    } catch (err) {
+      setDbMsg({
+        ok: false,
+        text: err instanceof Error ? err.message : 'Database sync failed.',
+      });
+    } finally {
+      setDbBusy(false);
+      setSyncProgress(null);
+    }
+  };
+
   const inspectedUserRow = inspectedUserUid
     ? usersList.find((u) => u.account.uid === inspectedUserUid) ?? null
     : null;
   const filteredInspectedBets = inspectedBets.filter(
     (b) => inspectedBetsFilter === 'all' || b.status === inspectedBetsFilter,
+  );
+
+  const highBalanceUsers = useMemo(
+    () =>
+      usersList.filter((u) => {
+        const bal =
+          (u.priv?.cashBalance ?? 0) +
+          (u.priv?.bonusBalance ?? 0) +
+          (u.priv?.giftBalance ?? 0);
+        return bal > effectiveLimits.balancePauseThreshold;
+      }),
+    [usersList, effectiveLimits.balancePauseThreshold],
   );
 
   const pendingWithdrawalsCount = allWithdrawals.filter((w) => w.status === 'pending').length;
@@ -726,25 +1391,64 @@ export function AdminView({ upcomingMatches }: { upcomingMatches: PublicMatch[] 
             <span>vieBet ADMIN CONSOLE</span>
           </div>
           <div className="text-xs text-zinc-400">
-            Read-Only Results &amp; Stats · Malipo PayWay Pays · Gifts
+            Read-Only Results &amp; Stats · Malipo PayWay Pays · Dual-DB Failover
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <span
+            className={`rounded-lg px-2.5 py-1.5 font-mono text-[11px] font-bold ${
+              activeDbMode === 'secondary'
+                ? 'bg-amber-500/20 text-amber-300 border border-amber-400/40'
+                : 'bg-[#2B3135] text-[#9CE800]'
+            }`}
+          >
+            {activeDbMode === 'secondary' ? 'DB #2 Failover Active' : 'DB #1 Primary Active'}
+          </span>
           <span className="rounded-lg bg-[#2B3135] px-3 py-1.5 font-mono text-[11px] font-bold text-[#9CE800]">
             System Online
           </span>
         </div>
       </div>
 
+      {quotaWarning && (
+        <div className="rounded-xl border border-amber-400/50 bg-amber-500/15 p-3.5 text-xs space-y-1.5 text-amber-950 dark:text-amber-200">
+          <div className="font-black text-amber-800 dark:text-amber-300">
+            Firestore Daily Free-Tier Read Quota Reached
+          </div>
+          <p className="text-[11px] leading-relaxed">{quotaWarning}</p>
+          <div className="flex flex-wrap items-center gap-3">
+            <button
+              type="button"
+              onClick={() => setTab('database')}
+              className="inline-flex items-center gap-1 rounded-lg bg-[#9CE800] px-2.5 py-1 text-[11px] font-black text-[#1B2023] cursor-pointer"
+            >
+              <Database className="h-3 w-3" />
+              <span>Open Dual-Database Sync Console</span>
+            </button>
+            <a
+              href={FIRESTORE_UPGRADE_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1 font-bold underline text-[#497B00] dark:text-[#9CE800]"
+            >
+              Open Firebase Console Database Quota
+              <ExternalLink className="h-3 w-3" />
+            </a>
+          </div>
+        </div>
+      )}
+
       {/* Desktop Top Nav Mirroring Admin Bottom Nav */}
-      <div className="hidden lg:grid grid-cols-4 gap-2 rounded-xl border border-zinc-200 bg-white p-1.5 dark:border-white/10 dark:bg-[#171A1D]">
+      <div className="hidden lg:grid grid-cols-6 gap-1.5 rounded-xl border border-zinc-200 bg-white p-1.5 dark:border-white/10 dark:bg-[#171A1D]">
         {(
           [
             { id: 'users' as const, label: `USERS (${usersList.length})`, Icon: Users },
             { id: 'results' as const, label: 'RESULTS', Icon: Trophy },
             { id: 'pays' as const, label: `PAYS (${pendingWithdrawalsCount})`, Icon: Banknote },
             { id: 'gifts' as const, label: 'GIFTS', Icon: Gift },
+            { id: 'predictor' as const, label: 'API & PREDICTOR', Icon: KeyRound },
+            { id: 'database' as const, label: activeDbMode === 'secondary' ? 'DB 2 ACTIVE' : 'DB SYNC', Icon: Database },
           ] as const
         ).map(({ id, label, Icon }) => {
           const active = tab === id;
@@ -756,14 +1460,14 @@ export function AdminView({ upcomingMatches }: { upcomingMatches: PublicMatch[] 
                 setTab(id);
                 if (id !== 'results') setSelectedMatchId(null);
               }}
-              className={`flex items-center justify-center gap-2 rounded-lg py-2.5 text-xs font-black transition cursor-pointer ${
+              className={`flex items-center justify-center gap-1.5 rounded-lg py-2.5 px-2 text-[11px] font-black transition cursor-pointer ${
                 active
                   ? 'bg-[#9CE800] text-[#1B2023]'
                   : 'text-zinc-600 hover:bg-zinc-100 dark:text-zinc-300 dark:hover:bg-white/5'
               }`}
             >
-              <Icon className="h-4 w-4" />
-              <span>{label}</span>
+              <Icon className="h-3.5 w-3.5 shrink-0" />
+              <span className="truncate">{label}</span>
             </button>
           );
         })}
@@ -855,7 +1559,7 @@ export function AdminView({ upcomingMatches }: { upcomingMatches: PublicMatch[] 
               </div>
             </div>
 
-            {/* Role & Verification Controls */}
+            {/* Role, Verification & 100M Betting Rule Controls */}
             <div className="flex flex-wrap items-center gap-2 border-t border-zinc-200 pt-3 dark:border-white/10">
               <button
                 type="button"
@@ -889,6 +1593,57 @@ export function AdminView({ upcomingMatches }: { upcomingMatches: PublicMatch[] 
                     </span>
                   </button>
                 )}
+
+              <button
+                type="button"
+                disabled={userActionBusy}
+                onClick={() =>
+                  void handleToggleUserBettingPause(inspectedUserRow, {
+                    paused: !Boolean(inspectedUserRow.priv?.bettingPaused),
+                  })
+                }
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-black transition cursor-pointer disabled:opacity-50 ${
+                  inspectedUserRow.priv?.bettingPaused
+                    ? 'bg-emerald-600 text-white hover:brightness-105'
+                    : 'border border-amber-500/40 bg-amber-500/10 text-amber-600 dark:text-amber-400'
+                }`}
+              >
+                {inspectedUserRow.priv?.bettingPaused ? (
+                  <>
+                    <PlayCircle className="h-3.5 w-3.5" />
+                    <span>Unpause Betting</span>
+                  </>
+                ) : (
+                  <>
+                    <PauseCircle className="h-3.5 w-3.5" />
+                    <span>Pause Betting</span>
+                  </>
+                )}
+              </button>
+
+              <button
+                type="button"
+                disabled={userActionBusy}
+                onClick={() => {
+                  const nextExempt = !Boolean(inspectedUserRow.priv?.highBalanceExempted);
+                  void handleToggleUserBettingPause(inspectedUserRow, {
+                    paused: nextExempt ? false : Boolean(inspectedUserRow.priv?.bettingPaused),
+                    exempt: nextExempt,
+                  });
+                }}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-black transition cursor-pointer disabled:opacity-50 ${
+                  inspectedUserRow.priv?.highBalanceExempted
+                    ? 'border border-zinc-300 bg-zinc-100 text-zinc-700 dark:border-white/15 dark:bg-[#2B3135] dark:text-zinc-200'
+                    : 'border border-[#9CE800]/50 bg-[#9CE800]/15 text-[#497B00] dark:text-[#9CE800]'
+                }`}
+              >
+                <ShieldCheck className="h-3.5 w-3.5" />
+                <span>
+                  {inspectedUserRow.priv?.highBalanceExempted
+                    ? 'Remove 100M Exemption'
+                    : 'Exempt from 100M Rule'}
+                </span>
+              </button>
             </div>
           </div>
 
@@ -1129,6 +1884,91 @@ export function AdminView({ upcomingMatches }: { upcomingMatches: PublicMatch[] 
 
       {tab === 'users' && !inspectedUserRow && (
         <div className="space-y-3">
+          {/* 100M Balance Rule & Pre-Existing High-Balance Helper */}
+          <div className="rounded-xl border border-amber-400/40 bg-amber-500/10 p-3.5 space-y-2.5 dark:bg-amber-950/25">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div className="text-xs font-black text-zinc-900 dark:text-white">
+                  100M Balance Betting Pause Rule &amp; Existing High-Balance Helper
+                </div>
+                <div className="text-[11px] text-zinc-600 dark:text-zinc-300">
+                  {highBalanceUsers.length} account(s) currently hold more than TSh{' '}
+                  {effectiveLimits.balancePauseThreshold.toLocaleString()} (withdraw-only resume).
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={highBalanceBusy || highBalanceUsers.length === 0}
+                  onClick={() => void handleBulkHighBalanceAction('pause_all')}
+                  className="inline-flex items-center gap-1 rounded-lg bg-[#252A2D] px-3 py-1.5 text-[11px] font-black text-amber-400 hover:brightness-110 disabled:opacity-50 cursor-pointer"
+                >
+                  <PauseCircle className="h-3.5 w-3.5" />
+                  <span>Pause All &gt; 100M</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={highBalanceBusy || highBalanceUsers.length === 0}
+                  onClick={() => void handleBulkHighBalanceAction('exempt_all')}
+                  className="inline-flex items-center gap-1 rounded-lg bg-[#9CE800] px-3 py-1.5 text-[11px] font-black text-[#1B2023] hover:brightness-105 disabled:opacity-50 cursor-pointer"
+                >
+                  <ShieldCheck className="h-3.5 w-3.5" />
+                  <span>Exempt All Existing &gt; 100M</span>
+                </button>
+              </div>
+            </div>
+
+            {highBalanceMsg && (
+              <div
+                className={`rounded-lg border px-3 py-2 text-xs font-bold ${
+                  highBalanceMsg.ok
+                    ? 'border-[#9CE800] bg-[#9CE800]/15 text-[#497B00] dark:text-[#9CE800]'
+                    : 'border-rose-400 bg-rose-500/15 text-rose-400'
+                }`}
+              >
+                {highBalanceMsg.text}
+              </div>
+            )}
+
+            {highBalanceUsers.length > 0 && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
+                {highBalanceUsers.slice(0, 6).map((u) => {
+                  const uBal =
+                    (u.priv?.cashBalance ?? 0) +
+                    (u.priv?.bonusBalance ?? 0) +
+                    (u.priv?.giftBalance ?? 0);
+                  return (
+                    <div
+                      key={u.account.uid}
+                      className="rounded-lg border border-zinc-200 bg-white/80 dark:border-white/10 dark:bg-[#14171A] px-3 py-2 flex items-center justify-between gap-2 text-xs"
+                    >
+                      <div className="min-w-0">
+                        <div className="font-bold text-zinc-900 dark:text-white truncate">
+                          {u.account.displayName}
+                        </div>
+                        <div className="font-mono text-[10px] text-zinc-500">
+                          TSH {uBal.toLocaleString()} ·{' '}
+                          {u.priv?.highBalanceExempted
+                            ? 'Exempted'
+                            : u.priv?.bettingPaused
+                              ? 'Paused'
+                              : 'Pending Audit'}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void handleOpenInspectUser(u.account.uid)}
+                        className="rounded bg-[#9CE800] px-2 py-1 text-[10px] font-black text-[#1B2023] cursor-pointer shrink-0"
+                      >
+                        Manage
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
           <div className="flex items-center justify-between gap-2 rounded-xl border border-zinc-200 bg-white p-3 dark:border-white/10 dark:bg-[#1E2326]">
             <div className="relative flex-1">
               <Search className="h-4 w-4 text-zinc-400 absolute left-3 top-2.5" />
@@ -1814,6 +2654,20 @@ export function AdminView({ upcomingMatches }: { upcomingMatches: PublicMatch[] 
                   className="w-full rounded-lg border border-zinc-300 bg-[#F4F5F0] px-3 py-2 font-mono text-xs font-bold disabled:opacity-55 dark:border-white/15 dark:bg-[#14171A] dark:text-white"
                 />
               </div>
+
+              <div className="space-y-1 sm:col-span-2 lg:col-span-3">
+                <label className="block text-[11px] font-bold text-zinc-600 dark:text-zinc-300">
+                  100M Balance Betting Pause Threshold (TSH — Pauses betting above this balance until user withdraws to or below limit)
+                </label>
+                <input
+                  type="number"
+                  min={100000}
+                  max={10000000000}
+                  value={balancePauseInput}
+                  onChange={(e) => setBalancePauseInput(e.target.value)}
+                  className="w-full rounded-lg border border-zinc-300 bg-[#F4F5F0] px-3 py-2 font-mono text-xs font-bold dark:border-white/15 dark:bg-[#14171A] dark:text-white"
+                />
+              </div>
             </div>
 
             {/* Toggle 2: 30% Deposit Regulatory Clearance Mode */}
@@ -1841,7 +2695,8 @@ export function AdminView({ upcomingMatches }: { upcomingMatches: PublicMatch[] 
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="text-[11px] font-mono text-zinc-500 dark:text-zinc-400">
                 Max Bet: TSH {effectiveLimits.maxBetAmount.toLocaleString()} · Max Win: TSH{' '}
-                {effectiveLimits.maxWinAmount.toLocaleString()} · 30% Clearance:{' '}
+                {effectiveLimits.maxWinAmount.toLocaleString()} · Pause Rule: TSH{' '}
+                {effectiveLimits.balancePauseThreshold.toLocaleString()} · 30% Clearance:{' '}
                 {effectiveLimits.blackSystemEnabled ? `ON (${effectiveLimits.blackSystemPct}%)` : 'OFF'}
               </div>
               <button
@@ -1877,13 +2732,22 @@ export function AdminView({ upcomingMatches }: { upcomingMatches: PublicMatch[] 
                 Approve withdrawals paid via Malipo PayWay or Refund back to user balance.
               </p>
             </div>
-            <input
-              type="text"
-              value={wdNote}
-              onChange={(e) => setWdNote(e.target.value)}
-              placeholder="Payout approval note..."
-              className="rounded-lg border border-zinc-300 bg-[#F4F5F0] px-3 py-1.5 text-xs dark:border-white/15 dark:bg-[#14171A] dark:text-white sm:w-56"
-            />
+            <div className="flex items-center gap-2">
+              <input
+                type="text"
+                value={wdNote}
+                onChange={(e) => setWdNote(e.target.value)}
+                placeholder="Payout approval note..."
+                className="rounded-lg border border-zinc-300 bg-[#F4F5F0] px-3 py-1.5 text-xs dark:border-white/15 dark:bg-[#14171A] dark:text-white sm:w-56"
+              />
+              <button
+                type="button"
+                onClick={() => void loadWithdrawals()}
+                className="rounded-lg bg-[#9CE800] px-3 py-1.5 text-xs font-black text-[#1B2023] cursor-pointer shrink-0"
+              >
+                Refresh
+              </button>
+            </div>
           </div>
 
           {wdMsg && (
@@ -2203,11 +3067,643 @@ export function AdminView({ upcomingMatches }: { upcomingMatches: PublicMatch[] 
       )}
 
       {/* =====================================================================
-       * ADMIN BOTTOM NAVIGATION BAR: USERS | RESULTS | PAYS | GIFTS
+       * TAB 5: API KEYS & PREDICTOR WEBSITE (Public/Private + API Key Console)
+       * ===================================================================== */}
+      {tab === 'predictor' && (
+        <div className="space-y-4">
+          {apiKeyMsg && (
+            <div
+              className={`rounded-xl border px-4 py-2.5 text-xs font-bold ${
+                apiKeyMsg.ok
+                  ? 'border-[#9CE800] bg-[#9CE800]/15 text-[#497B00] dark:text-[#9CE800]'
+                  : 'border-rose-300 bg-rose-50 text-rose-700 dark:border-rose-800 dark:bg-rose-950/50 dark:text-rose-300'
+              }`}
+            >
+              {apiKeyMsg.text}
+            </div>
+          )}
+
+          {/* Predictor Website Visibility Control */}
+          <div className="rounded-xl border border-zinc-200 bg-white p-4 space-y-3 dark:border-white/10 dark:bg-[#1E2326]">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="space-y-0.5">
+                <h2 className="text-sm font-black text-zinc-900 dark:text-white flex items-center gap-2">
+                  <Globe className="h-4 w-4 text-[#497B00] dark:text-[#9CE800]" />
+                  <span>Full-Page VieBet Predictor Website</span>
+                </h2>
+                <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                  {paymentSettings.predictorPublic
+                    ? 'Currently PUBLIC — Anyone can open /predictor and view live pre-crash & all-game predictions.'
+                    : 'Currently PRIVATE — Visitors must enter a valid Admin-issued API key or sign in as Admin.'}
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={apiKeysBusy}
+                  onClick={() => void handleTogglePredictorVisibility()}
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-black cursor-pointer disabled:opacity-50 ${
+                    paymentSettings.predictorPublic
+                      ? 'bg-[#252A2D] text-amber-400'
+                      : 'bg-[#9CE800] text-[#1B2023]'
+                  }`}
+                >
+                  {paymentSettings.predictorPublic ? (
+                    <>
+                      <Lock className="h-3.5 w-3.5" />
+                      <span>Switch to Private</span>
+                    </>
+                  ) : (
+                    <>
+                      <Unlock className="h-3.5 w-3.5" />
+                      <span>Switch to Public</span>
+                    </>
+                  )}
+                </button>
+
+                {onOpenPredictor && (
+                  <button
+                    type="button"
+                    onClick={onOpenPredictor}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-300 bg-[#F4F5F0] px-3.5 py-2 text-xs font-black text-zinc-900 hover:border-[#9CE800] dark:border-white/15 dark:bg-[#14171A] dark:text-white cursor-pointer"
+                  >
+                    <ExternalLink className="h-3.5 w-3.5" />
+                    <span>Open Predictor Website</span>
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {/* API Key Generator */}
+          <form
+            onSubmit={(e) => void handleCreateApiKey(e)}
+            className="rounded-xl border border-zinc-200 bg-white p-4 space-y-3 dark:border-white/10 dark:bg-[#1E2326]"
+          >
+            <div>
+              <h2 className="text-sm font-black text-zinc-900 dark:text-white flex items-center gap-2">
+                <KeyRound className="h-4 w-4 text-[#497B00] dark:text-[#9CE800]" />
+                <span>Generate Unified All-Games API Key</span>
+              </h2>
+              <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                One key authenticates every VieBet game (`/api/v1/aviator/*`, `/api/v1/sports/*`, `/api/v1/jackpots/*`, `/api/v1/flight/*`, `/api/v1/casino/*`) with pre-seeded crash/game outputs.
+              </p>
+            </div>
+
+            <div className="flex flex-col sm:flex-row gap-2">
+              <input
+                type="text"
+                maxLength={64}
+                value={newKeyName}
+                onChange={(e) => setNewKeyName(e.target.value)}
+                placeholder="Key label (e.g. Partner Predictor Portal)"
+                className="flex-1 rounded-lg border border-zinc-300 bg-[#F4F5F0] px-3 py-2 text-xs font-bold dark:border-white/15 dark:bg-[#14171A] dark:text-white"
+              />
+              <button
+                type="submit"
+                disabled={apiKeysBusy}
+                className="rounded-lg bg-[#9CE800] px-4 py-2 text-xs font-black text-[#1B2023] hover:brightness-105 disabled:opacity-50 cursor-pointer shrink-0"
+              >
+                {apiKeysBusy ? 'Generating...' : 'Create API Key'}
+              </button>
+            </div>
+
+            {newlyGeneratedKey && (
+              <div className="rounded-lg border border-[#9CE800] bg-[#14171A] p-3 space-y-2 text-white">
+                <div className="text-[11px] font-bold text-[#9CE800]">
+                  New Secret API Key Created (Shown Once — Copy Safely):
+                </div>
+                <div className="flex items-center justify-between gap-2 rounded bg-black/50 px-3 py-2 font-mono text-xs break-all">
+                  <span>{newlyGeneratedKey}</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      navigator.clipboard?.writeText(newlyGeneratedKey).catch(() => undefined);
+                      setCopiedNewKey(true);
+                      window.setTimeout(() => setCopiedNewKey(false), 2000);
+                    }}
+                    className="inline-flex items-center gap-1 rounded bg-[#9CE800] px-2.5 py-1 text-[11px] font-black text-[#1B2023] cursor-pointer shrink-0"
+                  >
+                    {copiedNewKey ? (
+                      <>
+                        <Check className="h-3.5 w-3.5" /> Copied
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="h-3.5 w-3.5" /> Copy
+                      </>
+                    )}
+                  </button>
+                </div>
+              </div>
+            )}
+          </form>
+
+          {/* Existing API Keys Table */}
+          <div className="rounded-xl border border-zinc-200 bg-white p-4 space-y-3 dark:border-white/10 dark:bg-[#1E2326]">
+            <div className="flex items-center justify-between">
+              <h3 className="text-xs font-black uppercase text-zinc-500 dark:text-zinc-400">
+                Issued API Keys ({apiKeys.length})
+              </h3>
+              <button
+                type="button"
+                onClick={() => void loadApiKeys()}
+                className="inline-flex items-center gap-1 text-xs font-bold text-[#497B00] dark:text-[#9CE800] cursor-pointer"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${apiKeysBusy ? 'animate-spin' : ''}`} />
+                Refresh
+              </button>
+            </div>
+
+            {apiKeys.length === 0 ? (
+              <p className="py-6 text-center text-xs text-zinc-500 dark:text-zinc-400">
+                No API keys issued yet. Create one above to share with external predictor websites.
+              </p>
+            ) : (
+              <div className="space-y-2">
+                {apiKeys.map((k) => (
+                  <div
+                    key={k.id}
+                    className="rounded-xl border border-zinc-200 bg-[#F4F5F0] p-3 dark:border-white/10 dark:bg-[#14171A] flex flex-wrap items-center justify-between gap-3"
+                  >
+                    <div className="space-y-0.5 min-w-0">
+                      <div className="flex items-center gap-2">
+                        <span className="text-xs font-black text-zinc-900 dark:text-white">
+                          {k.name}
+                        </span>
+                        <span
+                          className={`rounded px-1.5 py-0.5 text-[10px] font-black uppercase ${
+                            k.active
+                              ? 'bg-[#9CE800]/20 text-[#497B00] dark:text-[#9CE800]'
+                              : 'bg-rose-500/15 text-rose-500'
+                          }`}
+                        >
+                          {k.active ? 'Active' : 'Revoked'}
+                        </span>
+                      </div>
+                      <div className="font-mono text-[11px] text-zinc-500 dark:text-zinc-400">
+                        {k.prefix}••••••••{k.last4} · {k.requestCount || 0} requests
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        disabled={apiKeysBusy}
+                        onClick={() => void handleToggleApiKeyActive(k)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-zinc-300 bg-white px-2.5 py-1.5 text-[11px] font-bold text-zinc-800 hover:border-[#9CE800] dark:border-white/15 dark:bg-[#1E2326] dark:text-white cursor-pointer"
+                      >
+                        <Power className="h-3.5 w-3.5" />
+                        <span>{k.active ? 'Revoke' : 'Restore'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={apiKeysBusy}
+                        onClick={() => void handleDeleteApiKey(k)}
+                        className="inline-flex items-center gap-1 rounded-lg bg-[#E53935] px-2.5 py-1.5 text-[11px] font-bold text-white cursor-pointer"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                        <span>Delete</span>
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* =====================================================================
+       * TAB 6: DUAL-DATABASE FAILOVER & MIRROR SYNC (Two Firebase Accounts)
+       * ===================================================================== */}
+      {tab === 'database' && (
+        <div className="space-y-4">
+          {dbMsg && (
+            <div
+              className={`rounded-xl border px-4 py-2.5 text-xs font-bold ${
+                dbMsg.ok
+                  ? 'border-[#9CE800] bg-[#9CE800]/15 text-[#497B00] dark:text-[#9CE800]'
+                  : 'border-rose-300 bg-rose-50 text-rose-700 dark:border-rose-800 dark:bg-rose-950/50 dark:text-rose-300'
+              }`}
+            >
+              {dbMsg.text}
+            </div>
+          )}
+
+          {/* Database 1 & Database 2 Live Status Cards */}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            {/* Database 1 Card */}
+            <div
+              className={`rounded-xl border p-4 space-y-2.5 bg-white dark:bg-[#1E2326] ${
+                activeDbMode === 'primary'
+                  ? 'border-[#9CE800] ring-1 ring-[#9CE800]/40'
+                  : 'border-zinc-200 dark:border-white/10'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs font-black text-zinc-900 dark:text-white">
+                  <Server className="h-4 w-4 text-[#497B00] dark:text-[#9CE800]" />
+                  <span>Database 1 (Primary Firebase)</span>
+                </div>
+                <span
+                  className={`rounded px-2 py-0.5 text-[10px] font-black uppercase ${
+                    activeDbMode === 'primary'
+                      ? 'bg-[#9CE800] text-[#1B2023]'
+                      : 'bg-zinc-200 text-zinc-700 dark:bg-white/10 dark:text-zinc-300'
+                  }`}
+                >
+                  {activeDbMode === 'primary' ? 'Active Now' : 'Standby'}
+                </span>
+              </div>
+
+              <div className="space-y-1 font-mono text-[11px] text-zinc-600 dark:text-zinc-300">
+                <div>
+                  Project: <span className="font-bold text-zinc-900 dark:text-white">{firebaseConfig.projectId}</span>
+                </div>
+                <div className="truncate">
+                  DB ID: <span className="font-bold">{firebaseConfig.firestoreDatabaseId}</span>
+                </div>
+                <div className="flex items-center gap-1.5 pt-1">
+                  {dualDbStatus.primaryQuotaExceededToday ? (
+                    <span className="inline-flex items-center gap-1 rounded bg-rose-500/15 px-2 py-0.5 text-[10px] font-black text-rose-500">
+                      <AlertTriangle className="h-3 w-3" /> Quota Exceeded Today
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center gap-1 rounded bg-[#9CE800]/20 px-2 py-0.5 text-[10px] font-black text-[#497B00] dark:text-[#9CE800]">
+                      <CheckCircle2 className="h-3 w-3" /> Healthy
+                    </span>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {/* Database 2 Card */}
+            <div
+              className={`rounded-xl border p-4 space-y-2.5 bg-white dark:bg-[#1E2326] ${
+                activeDbMode === 'secondary'
+                  ? 'border-[#9CE800] ring-1 ring-[#9CE800]/40'
+                  : 'border-zinc-200 dark:border-white/10'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs font-black text-zinc-900 dark:text-white">
+                  <Database className="h-4 w-4 text-amber-500" />
+                  <span>Database 2 (Backup Account #2)</span>
+                </div>
+                <span
+                  className={`rounded px-2 py-0.5 text-[10px] font-black uppercase ${
+                    activeDbMode === 'secondary'
+                      ? 'bg-[#9CE800] text-[#1B2023]'
+                      : dualDbStatus.connected
+                        ? 'bg-amber-500/15 text-amber-600 dark:text-amber-300'
+                        : 'bg-zinc-200 text-zinc-600 dark:bg-white/10 dark:text-zinc-400'
+                  }`}
+                >
+                  {activeDbMode === 'secondary'
+                    ? 'Active Failover'
+                    : dualDbStatus.connected
+                      ? 'Ready Standby'
+                      : 'Not Connected'}
+                </span>
+              </div>
+
+              <div className="space-y-1 font-mono text-[11px] text-zinc-600 dark:text-zinc-300">
+                <div>
+                  Project:{' '}
+                  <span className="font-bold text-zinc-900 dark:text-white">
+                    {dualDbStatus.config?.projectId || 'Not configured'}
+                  </span>
+                </div>
+                <div className="truncate">
+                  DB ID:{' '}
+                  <span className="font-bold">
+                    {dualDbStatus.config?.firestoreDatabaseId || '(default)'}
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                  {dualDbStatus.isHardcodedDefault && (
+                    <span className="inline-flex items-center gap-1 rounded bg-zinc-200 px-2 py-0.5 text-[10px] font-black text-zinc-800 dark:bg-white/10 dark:text-zinc-200">
+                      Built-In Hardcoded Backup
+                    </span>
+                  )}
+                  {dualDbStatus.secondaryQuotaExceededToday ? (
+                    <span className="inline-flex items-center gap-1 rounded bg-rose-500/15 px-2 py-0.5 text-[10px] font-black text-rose-500">
+                      <AlertTriangle className="h-3 w-3" /> Quota Exceeded Today
+                    </span>
+                  ) : dualDbStatus.connected ? (
+                    <span className="inline-flex items-center gap-1 rounded bg-[#9CE800]/20 px-2 py-0.5 text-[10px] font-black text-[#497B00] dark:text-[#9CE800]">
+                      <CheckCircle2 className="h-3 w-3" /> Connected
+                    </span>
+                  ) : null}
+                  {dualDbStatus.autoSyncRunning ? (
+                    <span className="inline-flex items-center gap-1 rounded bg-amber-500/15 px-2 py-0.5 text-[10px] font-black text-amber-600 dark:text-amber-300">
+                      Auto-Syncing...
+                    </span>
+                  ) : dualDbStatus.lastAutoSyncSummary ? (
+                    <span className="inline-flex items-center gap-1 rounded bg-emerald-500/15 px-2 py-0.5 text-[10px] font-bold text-emerald-700 dark:text-emerald-300">
+                      {dualDbStatus.lastAutoSyncSummary}
+                    </span>
+                  ) : null}
+
+                  {dualDbStatus.connected && (
+                    dualDbStatus.authSignedIn ? (
+                      <button
+                        type="button"
+                        onClick={() => void signOutSecondary()}
+                        className="rounded border border-zinc-300 px-2 py-0.5 text-[10px] font-black hover:border-rose-400 cursor-pointer dark:border-white/15"
+                      >
+                        Signed in: {dualDbStatus.authEmail || 'Account #2'} (Sign out)
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void signInSecondaryWithGoogle().catch((e) =>
+                            setDbMsg({
+                              ok: false,
+                              text: e instanceof Error ? e.message : 'Account #2 Google sign-in failed.',
+                            }),
+                          )
+                        }
+                        className="rounded bg-[#9CE800] px-2.5 py-0.5 text-[10px] font-black text-[#1B2023] hover:brightness-105 cursor-pointer"
+                      >
+                        Sign In Account #2 (Google)
+                      </button>
+                    )
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* Failover Policy Switch & Mirror Sync Buttons */}
+          <div className="rounded-xl border border-zinc-200 bg-white p-4 space-y-3.5 dark:border-white/10 dark:bg-[#1E2326]">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="text-sm font-black text-zinc-900 dark:text-white flex items-center gap-2">
+                  <ArrowLeftRight className="h-4 w-4 text-[#497B00] dark:text-[#9CE800]" />
+                  <span>Failover Mode &amp; Data Mirroring</span>
+                </h2>
+                <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                  Every bet, balance change, deposit, withdrawal, and user update automatically mirrors to the standby database when both are connected.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  clearQuotaFlagsToday();
+                  setDbMsg({ ok: true, text: "Today's quota exhaustion flags cleared." });
+                }}
+                className="rounded-lg border border-zinc-300 px-2.5 py-1.5 text-[11px] font-bold text-zinc-700 hover:border-[#9CE800] dark:border-white/15 dark:text-zinc-200 cursor-pointer"
+              >
+                Reset Quota Flags
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+              {(
+                [
+                  { id: 'auto' as const, title: 'Auto Failover', desc: 'Use DB 1, switch to DB 2 on quota end' },
+                  { id: 'primary' as const, title: 'Force Database 1', desc: 'Always read/write Primary first' },
+                  { id: 'secondary' as const, title: 'Force Database 2', desc: 'Use Account #2 immediately' },
+                ] as const
+              ).map((opt) => {
+                const selected = dualDbStatus.policy === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    disabled={dbBusy || (opt.id === 'secondary' && !dualDbStatus.connected)}
+                    onClick={() => void handleChangeFailoverPolicy(opt.id)}
+                    className={`rounded-xl border p-3 text-left transition cursor-pointer disabled:opacity-45 ${
+                      selected
+                        ? 'border-[#9CE800] bg-[#9CE800]/15 text-zinc-900 dark:text-white'
+                        : 'border-zinc-200 bg-[#F4F5F0] text-zinc-700 hover:border-zinc-400 dark:border-white/10 dark:bg-[#14171A] dark:text-zinc-300'
+                    }`}
+                  >
+                    <div className="text-xs font-black">{opt.title}</div>
+                    <div className="text-[11px] opacity-80">{opt.desc}</div>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-zinc-200 dark:border-white/10">
+              <button
+                type="button"
+                disabled={dbBusy || !dualDbStatus.connected}
+                onClick={() => void handleSyncDatabases('primary_to_secondary')}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#9CE800] px-3.5 py-2 text-xs font-black text-[#1B2023] hover:brightness-105 disabled:opacity-45 cursor-pointer"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${dbBusy ? 'animate-spin' : ''}`} />
+                <span>Sync DB 1 &rarr; DB 2 Now</span>
+              </button>
+              <button
+                type="button"
+                disabled={dbBusy || !dualDbStatus.connected}
+                onClick={() => void handleSyncDatabases('secondary_to_primary')}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#252A2D] px-3.5 py-2 text-xs font-black text-white hover:brightness-110 disabled:opacity-45 cursor-pointer"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${dbBusy ? 'animate-spin' : ''}`} />
+                <span>Sync DB 2 &rarr; DB 1 Now</span>
+              </button>
+            </div>
+
+            {syncProgress && (
+              <div className="rounded-lg bg-[#14171A] px-3 py-2 font-mono text-[11px] text-[#9CE800]">
+                {syncProgress}
+              </div>
+            )}
+
+            {syncSummary && (
+              <div className="rounded-xl border border-zinc-200 bg-[#F4F5F0] p-3 text-xs space-y-2 dark:border-white/10 dark:bg-[#14171A]">
+                <div className="font-black text-zinc-900 dark:text-white">
+                  Mirror Sync Summary ({syncSummary.totalDocs.toLocaleString()} documents copied)
+                </div>
+                <div className="flex flex-wrap gap-1.5 font-mono text-[10px]">
+                  {Object.entries(syncSummary.collections).map(([col, cnt]) => (
+                    <span
+                      key={col}
+                      className="rounded bg-white px-2 py-0.5 text-zinc-700 dark:bg-[#1E2326] dark:text-zinc-200"
+                    >
+                      {col}: {cnt}
+                    </span>
+                  ))}
+                </div>
+                {syncSummary.errors.length > 0 && (
+                  <div className="text-[11px] text-rose-500 space-y-0.5">
+                    {syncSummary.errors.map((err, i) => (
+                      <div key={i}>{err}</div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* Connect Secondary Firebase Account #2 Form */}
+          <form
+            onSubmit={(e) => void handleSaveSecondaryDb(e)}
+            className="rounded-xl border border-zinc-200 bg-white p-4 space-y-3 dark:border-white/10 dark:bg-[#1E2326]"
+          >
+            <div>
+              <h3 className="text-sm font-black text-zinc-900 dark:text-white">
+                Connect Second Firebase Account (Database #2)
+              </h3>
+              <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                Create a Firebase project in your second Google account, enable Firestore &amp; Google Sign-In, then paste your Web SDK `firebaseConfig` below.
+              </p>
+            </div>
+
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <label className="text-[11px] font-bold text-zinc-600 dark:text-zinc-300">
+                  Quick Paste Full firebaseConfig Object / JSON
+                </label>
+                <button
+                  type="button"
+                  onClick={handleParseFirebaseConfigPaste}
+                  className="rounded bg-[#252A2D] px-2.5 py-1 text-[10px] font-black text-[#9CE800] cursor-pointer"
+                >
+                  Auto-Fill Fields
+                </button>
+              </div>
+              <textarea
+                rows={3}
+                value={secConfigPaste}
+                onChange={(e) => setSecConfigPaste(e.target.value)}
+                placeholder={'{\n  apiKey: "AIza...",\n  authDomain: "your-second-app.firebaseapp.com",\n  projectId: "your-second-app",\n  appId: "1:123:web:abc"\n}'}
+                className="w-full rounded-lg border border-zinc-300 bg-[#F4F5F0] p-2.5 font-mono text-[11px] dark:border-white/15 dark:bg-[#14171A] dark:text-white"
+              />
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <div className="space-y-1">
+                <label className="block text-[11px] font-bold text-zinc-600 dark:text-zinc-300">
+                  Project ID (Different Account)
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={secProjectId}
+                  onChange={(e) => setSecProjectId(e.target.value)}
+                  placeholder="viebet-backup-project"
+                  className="w-full rounded-lg border border-zinc-300 bg-[#F4F5F0] px-3 py-2 font-mono text-xs dark:border-white/15 dark:bg-[#14171A] dark:text-white"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="block text-[11px] font-bold text-zinc-600 dark:text-zinc-300">
+                  API Key
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={secApiKey}
+                  onChange={(e) => setSecApiKey(e.target.value)}
+                  placeholder="AIza..."
+                  className="w-full rounded-lg border border-zinc-300 bg-[#F4F5F0] px-3 py-2 font-mono text-xs dark:border-white/15 dark:bg-[#14171A] dark:text-white"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="block text-[11px] font-bold text-zinc-600 dark:text-zinc-300">
+                  Auth Domain
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={secAuthDomain}
+                  onChange={(e) => setSecAuthDomain(e.target.value)}
+                  placeholder="viebet-backup.firebaseapp.com"
+                  className="w-full rounded-lg border border-zinc-300 bg-[#F4F5F0] px-3 py-2 font-mono text-xs dark:border-white/15 dark:bg-[#14171A] dark:text-white"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="block text-[11px] font-bold text-zinc-600 dark:text-zinc-300">
+                  App ID
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={secAppId}
+                  onChange={(e) => setSecAppId(e.target.value)}
+                  placeholder="1:...:web:..."
+                  className="w-full rounded-lg border border-zinc-300 bg-[#F4F5F0] px-3 py-2 font-mono text-xs dark:border-white/15 dark:bg-[#14171A] dark:text-white"
+                />
+              </div>
+              <div className="space-y-1 sm:col-span-2">
+                <label className="block text-[11px] font-bold text-zinc-600 dark:text-zinc-300">
+                  Firestore Database ID (Leave as (default) unless using a named Firestore database)
+                </label>
+                <input
+                  type="text"
+                  value={secDbId}
+                  onChange={(e) => setSecDbId(e.target.value)}
+                  placeholder="(default)"
+                  className="w-full rounded-lg border border-zinc-300 bg-[#F4F5F0] px-3 py-2 font-mono text-xs dark:border-white/15 dark:bg-[#14171A] dark:text-white"
+                />
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 pt-1">
+              <button
+                type="submit"
+                disabled={dbBusy}
+                className="rounded-xl bg-[#9CE800] px-4 py-2.5 text-xs font-black text-[#1B2023] hover:brightness-105 disabled:opacity-50 cursor-pointer"
+              >
+                {dbBusy ? 'Saving...' : 'Save & Connect Database #2'}
+              </button>
+              {dualDbStatus.configured && !dualDbStatus.isHardcodedDefault && (
+                <button
+                  type="button"
+                  disabled={dbBusy}
+                  onClick={() => void handleDisconnectSecondaryDb()}
+                  className="rounded-xl bg-[#252A2D] px-4 py-2.5 text-xs font-black text-white hover:brightness-110 disabled:opacity-50 cursor-pointer"
+                >
+                  Reset to Built-In Backup
+                </button>
+              )}
+            </div>
+          </form>
+
+          {/* Copyable Secondary Firestore Rules */}
+          <div className="rounded-xl border border-zinc-200 bg-white p-4 space-y-2.5 dark:border-white/10 dark:bg-[#1E2326]">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-xs font-black uppercase text-zinc-900 dark:text-white">
+                  Account #2 Firestore Security Rules (Required Once)
+                </h3>
+                <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                  Paste &amp; publish these rules in Firebase Console &rarr; Firestore &rarr; Rules on your second account so Google accounts sync identically across both databases.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  navigator.clipboard?.writeText(SECONDARY_FIRESTORE_RULES_TEMPLATE).catch(() => undefined);
+                  setCopiedRules(true);
+                  window.setTimeout(() => setCopiedRules(false), 2000);
+                }}
+                className="inline-flex items-center gap-1 rounded-lg bg-[#9CE800] px-3 py-1.5 text-[11px] font-black text-[#1B2023] cursor-pointer shrink-0"
+              >
+                {copiedRules ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                <span>{copiedRules ? 'Copied Rules!' : 'Copy Rules'}</span>
+              </button>
+            </div>
+            <pre className="max-h-56 overflow-auto rounded-lg bg-[#14171A] p-3 font-mono text-[10px] text-zinc-300 leading-relaxed">
+              {SECONDARY_FIRESTORE_RULES_TEMPLATE}
+            </pre>
+          </div>
+        </div>
+      )}
+
+      {/* =====================================================================
+       * ADMIN BOTTOM NAVIGATION BAR: USERS | RESULTS | PAYS | GIFTS | API | DB
        * ===================================================================== */}
       <nav
         aria-label="Admin bottom navigation"
-        className="lg:hidden fixed bottom-0 inset-x-0 z-40 grid grid-cols-4 h-14 bg-[#252A2D] dark:bg-[#14171A] text-white border-t border-black/30 dark:border-white/10"
+        className="lg:hidden fixed bottom-0 inset-x-0 z-40 grid grid-cols-6 h-14 bg-[#252A2D] dark:bg-[#14171A] text-white border-t border-black/30 dark:border-white/10"
       >
         {(
           [
@@ -2215,6 +3711,8 @@ export function AdminView({ upcomingMatches }: { upcomingMatches: PublicMatch[] 
             { id: 'results' as const, label: 'Results', Icon: Trophy, badge: 0 },
             { id: 'pays' as const, label: 'Pays', Icon: Banknote, badge: pendingWithdrawalsCount },
             { id: 'gifts' as const, label: 'Gifts', Icon: Gift, badge: 0 },
+            { id: 'predictor' as const, label: 'API', Icon: KeyRound, badge: apiKeys.length },
+            { id: 'database' as const, label: 'DB 2', Icon: Database, badge: activeDbMode === 'secondary' ? 2 : 0 },
           ] as const
         ).map(({ id, label, Icon, badge }) => {
           const active = tab === id;

@@ -39,6 +39,9 @@ export interface UserPrivateInfo {
   totalWon: number;
   referralEarnings: number;
   blackSystemCredit?: number;
+  bettingPaused?: boolean;
+  highBalanceExempted?: boolean;
+  lastDepositUnpausedAt?: number;
   createdAt?: unknown;
   updatedAt?: unknown;
 }
@@ -54,6 +57,8 @@ export interface PlatformPaymentSettings {
   maxBetAmount: number;
   blackSystemEnabled: boolean;
   blackSystemPct: number;
+  predictorPublic?: boolean;
+  balancePauseThreshold?: number;
   updatedBy?: string;
   updatedAt?: unknown;
 }
@@ -434,4 +439,5 @@ export type AppTab =
   | 'account'
   | 'terms'
   | 'privacy'
-  | 'admin';
+  | 'admin'
+  | 'predictor';

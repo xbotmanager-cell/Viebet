@@ -767,7 +767,15 @@ export function CasinoGameBottomBar({
 }
 
 export function useCasinoControls() {
-  const { firebaseUser, privateInfo, signInWithGoogle, deductCasinoStake, creditCasinoPayout } = useAuth();
+  const {
+    firebaseUser,
+    privateInfo,
+    isBettingPausedByBalance,
+    balancePauseReason,
+    signInWithGoogle,
+    deductCasinoStake,
+    creditCasinoPayout,
+  } = useAuth();
   const [stake, setStake] = useState('1000');
   const cleanStake = Math.round(Number(stake) || 0);
   const avail =
@@ -778,6 +786,8 @@ export function useCasinoControls() {
   return {
     firebaseUser,
     privateInfo,
+    isBettingPausedByBalance,
+    balancePauseReason,
     signInWithGoogle,
     deductCasinoStake,
     creditCasinoPayout,
@@ -795,7 +805,9 @@ export function WalletStakeBox({
   controls: ReturnType<typeof useCasinoControls>;
   disabled?: boolean;
 }) {
-  const { privateInfo, avail, stake, setStake } = controls;
+  const { privateInfo, avail, stake, setStake, isBettingPausedByBalance, balancePauseReason } =
+    controls;
+  const inputDisabled = Boolean(disabled || isBettingPausedByBalance);
   return (
     <div className="space-y-2.5">
       {privateInfo && (
@@ -807,25 +819,35 @@ export function WalletStakeBox({
         </div>
       )}
 
+      {isBettingPausedByBalance && (
+        <div className="rounded bg-amber-500/15 border border-amber-400/50 px-3 py-2 text-[11px] text-amber-200 space-y-1">
+          <div className="font-black text-amber-300">Betting Paused (&gt; 100M Balance Rule)</div>
+          <div>
+            {balancePauseReason ||
+              'Withdraw to reduce balance <= 100,000,000 TZS (depositing will not unlock).'}
+          </div>
+        </div>
+      )}
+
       <div className="space-y-1.5">
         <label className="block text-xs font-bold text-slate-200">Stake (TZS)</label>
         <input
           type="number"
           min={100}
           max={2000000}
-          disabled={disabled}
+          disabled={inputDisabled}
           value={stake}
           onChange={(e) => setStake(e.target.value)}
-          className="w-full px-3 py-2 rounded bg-[#121618] border border-white/15 text-sm font-bold text-white font-mono-num focus:outline-none focus:border-[#9CE800]"
+          className="w-full px-3 py-2 rounded bg-[#121618] border border-white/15 text-sm font-bold text-white font-mono-num focus:outline-none focus:border-[#9CE800] disabled:opacity-50"
         />
         <div className="grid grid-cols-4 gap-1">
           {[500, 1000, 5000, 20000].map((c) => (
             <button
               key={c}
               type="button"
-              disabled={disabled}
+              disabled={inputDisabled}
               onClick={() => setStake(String(c))}
-              className="py-1 rounded bg-[#252A2D] hover:bg-[#353B3F] border border-white/10 text-[11px] font-mono-num font-bold text-slate-200 cursor-pointer"
+              className="py-1 rounded bg-[#252A2D] hover:bg-[#353B3F] border border-white/10 text-[11px] font-mono-num font-bold text-slate-200 cursor-pointer disabled:opacity-50"
             >
               {c.toLocaleString()}
             </button>

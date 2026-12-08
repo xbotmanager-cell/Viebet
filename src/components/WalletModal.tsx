@@ -46,6 +46,8 @@ export function WalletModal({ open, initialTab = 'deposit', onClose }: WalletMod
     deposits,
     withdrawals,
     effectiveLimits,
+    isBettingPausedByBalance,
+    balancePauseReason,
     initMalipoDeposit,
     checkMalipoDepositStatus,
     requestWithdrawal,
@@ -649,6 +651,27 @@ export function WalletModal({ open, initialTab = 'deposit', onClose }: WalletMod
                   </p>
                 </div>
 
+                {isBettingPausedByBalance && (
+                  <div className="rounded-xl border border-amber-400/55 bg-amber-500/15 p-3.5 text-xs text-zinc-100 space-y-2">
+                    <div className="font-black text-amber-300">
+                      Betting Paused (&gt; 100M Balance Rule) — Depositing Does NOT Unlock
+                    </div>
+                    <p className="text-[11px] leading-relaxed text-amber-100/90">
+                      Your total balance exceeds TSh{' '}
+                      {effectiveLimits.balancePauseThreshold.toLocaleString()}. Depositing will not
+                      resume betting — withdraw funds to reduce your balance to or below TSh{' '}
+                      {effectiveLimits.balancePauseThreshold.toLocaleString()} to unlock betting.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => setActiveView('withdraw')}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#9CE800] px-3 py-1.5 text-[11px] font-black text-[#1B2023] hover:brightness-105 cursor-pointer"
+                    >
+                      Go to Withdraw Tab
+                    </button>
+                  </div>
+                )}
+
                 {/* Inner Form Card matching Screenshot 1 */}
                 <form
                   onSubmit={handleStartDeposit}
@@ -1088,6 +1111,46 @@ export function WalletModal({ open, initialTab = 'deposit', onClose }: WalletMod
                   </p>
                 </div>
               </div>
+
+              {isBettingPausedByBalance && (
+                <div className="rounded-xl border border-[#9CE800]/45 bg-[#9CE800]/10 p-3.5 text-xs text-zinc-100 space-y-2">
+                  <div className="font-black text-[#9CE800]">
+                    Withdraw to Unlock Betting
+                  </div>
+                  <p className="text-[11px] leading-relaxed text-zinc-300">
+                    Withdraw at least{' '}
+                    <span className="font-black text-white">
+                      TSh{' '}
+                      {Math.max(
+                        minWithdrawal,
+                        totalBalance - effectiveLimits.balancePauseThreshold,
+                      ).toLocaleString()}
+                    </span>{' '}
+                    to reduce your balance to or below TSh{' '}
+                    {effectiveLimits.balancePauseThreshold.toLocaleString()} and automatically
+                    resume betting across all games.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setWdAmount(
+                        String(
+                          Math.min(
+                            maxWithdrawal,
+                            Math.max(
+                              minWithdrawal,
+                              totalBalance - effectiveLimits.balancePauseThreshold,
+                            ),
+                          ),
+                        ),
+                      )
+                    }
+                    className="rounded-lg bg-[#9CE800] px-3 py-1.5 text-[11px] font-black text-[#1B2023] hover:brightness-105 cursor-pointer"
+                  >
+                    Fill Minimum to Unlock Betting
+                  </button>
+                </div>
+              )}
 
               <form onSubmit={handleWithdraw} className="rounded-xl border border-white/10 bg-[#23282C] p-4 space-y-4">
                 <div className="flex items-center justify-between rounded-lg bg-[#1B1F23] p-3">
