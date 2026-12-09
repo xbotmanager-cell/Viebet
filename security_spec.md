@@ -20,4 +20,4 @@
 9. **Re-opening Settled Bet**: User calling `update(/bets/{betId}, { status: 'won', payout: 999999 })` after `status == 'lost'`.
 10. **Non-Owner Sending Gift Money**: Regular user calling `update(/users/userB/private/info, { giftBalance: 100000 })`.
 11. **Resource Poisoning via Oversized ID**: `POST /bets/{1500-char-id}` (fails `isValidId`).
-12. **Client Timestamp Spoofing**: `POST /deposits/{id}` with `{ createdAt: "2020-01-01T00:00:00Z" }` instead of `request.time`.
+12. **Client Timestamp Spoofing**: `POST /deposits/{id}` with `{ createdAt: "2020-01-01T00:00:00Z" }` instead of `request.time` .
